@@ -23,20 +23,25 @@
 (defvar sprite-api--token-cache (make-hash-table :test 'equal)
   "Cache of API tokens keyed by org name.")
 
+(defvar sprite-api--orgs-cache nil
+  "Cached list of orgs.  Set once per session.")
+
 (defun sprite-api-get-orgs ()
   "Get list of configured orgs from the sprite CLI.
-Returns a list of org name strings."
-  (with-temp-buffer
-    (let ((exit-code (call-process "sprite" nil t nil "org" "list")))
-      (if (zerop exit-code)
-          (let ((output (buffer-string))
-                (orgs '()))
-            ;; Parse lines like "  1. thomas-ptacek (via fly.io login: ...)"
-            (dolist (line (split-string output "\n"))
-              (when (string-match "^[[:space:]]*[0-9]+\\.[[:space:]]+\\([^[:space:]]+\\)" line)
-                (push (match-string 1 line) orgs)))
-            (nreverse orgs))
-        (error "Failed to run sprite org list: %s" (buffer-string))))))
+Returns a list of org name strings.  Cached after first call."
+  (or sprite-api--orgs-cache
+      (setq sprite-api--orgs-cache
+            (with-temp-buffer
+              (let ((exit-code (call-process "sprite" nil t nil "org" "list")))
+                (if (zerop exit-code)
+                    (let ((output (buffer-string))
+                          (orgs '()))
+                      ;; Parse lines like "  1. thomas-ptacek (via fly.io login: ...)"
+                      (dolist (line (split-string output "\n"))
+                        (when (string-match "^[[:space:]]*[0-9]+\\.[[:space:]]+\\([^[:space:]]+\\)" line)
+                          (push (match-string 1 line) orgs)))
+                      (nreverse orgs))
+                  (error "Failed to run sprite org list: %s" (buffer-string))))))))
 
 (defun sprite-api-get-token (org)
   "Get API token for ORG.
@@ -321,7 +326,7 @@ RECURSIVE if non-nil applies to all files in directory."
 CMD is a list of command and arguments.
 STDIN is optional string to send as stdin.
 DIR is optional working directory.
-Returns stdout as a string."
+Returns stdout as a string (stripped of exec API framing bytes)."
   (let* ((cmd-params (mapconcat (lambda (c) (format "cmd=%s" (url-hexify-string c)))
                                 cmd "&"))
          (dir-param (if dir (format "&dir=%s" (url-hexify-string dir)) ""))
@@ -344,7 +349,25 @@ Returns stdout as a string."
         (let ((body (buffer-substring-no-properties (point) (point-max))))
           (when (and status-code (>= status-code 400))
             (signal 'file-error (list "Sprite exec error" status-code body)))
-          body)))))
+          ;; Strip exec API framing: SOH (0x01) prefix, and trailing control chars
+          (sprite-api--strip-exec-framing body))))))
+
+(defun sprite-api--strip-exec-framing (data)
+  "Strip exec API framing bytes from DATA.
+The exec API returns framed output: SOH (0x01) + stdout + control bytes."
+  (let ((start 0)
+        (end (length data)))
+    ;; Skip leading SOH (0x01) byte if present
+    (when (and (> end 0) (= (aref data 0) 1))
+      (setq start 1))
+    ;; Strip trailing control characters (0x00-0x1F except newline/tab)
+    (while (and (> end start)
+                (let ((c (aref data (1- end))))
+                  (and (< c 32) (/= c 10) (/= c 9))))
+      (setq end (1- end)))
+    ;; Also strip trailing whitespace
+    (setq data (substring data start end))
+    (string-trim-right data)))
 
 (provide 'sprite-api)
 ;;; sprite-api.el ends here

@@ -73,22 +73,31 @@ Group 1 is the sprite name, group 2 is the absolute path.")
 Rewrites sprite:<name>:/path to /sprite:<name>:/path and delegates to TRAMP.
 OPERATION is the file operation, ARGS are its arguments."
   (let ((filename (car args)))
-    (if (and (stringp filename)
-             (string-match sprite-tramp-file-name-regexp filename))
-        ;; Rewrite to TRAMP format and re-invoke
-        (let* ((sprite-name (match-string 1 filename))
-               (path (match-string 2 filename))
-               (tramp-filename (format "/sprite:%s:%s" sprite-name path))
-               ;; Temporarily remove our handler to avoid infinite recursion
-               (file-name-handler-alist
-                (rassq-delete-all 'sprite-tramp-rewrite-handler
-                                  (copy-alist file-name-handler-alist))))
-          (apply operation tramp-filename (cdr args)))
-      ;; Not our format, pass through
+    (cond
+     ;; Direct match: sprite:name:/path
+     ((and (stringp filename)
+           (string-match sprite-tramp-file-name-regexp filename))
+      (let* ((sprite-name (match-string 1 filename))
+             (path (match-string 2 filename))
+             (tramp-filename (format "/sprite:%s:%s" sprite-name path))
+             (file-name-handler-alist
+              (rassq-delete-all 'sprite-tramp-rewrite-handler
+                                (copy-alist file-name-handler-alist))))
+        (apply operation tramp-filename (cdr args))))
+
+     ;; Special handling for expand-file-name to catch sprite: before expansion
+     ((and (eq operation 'expand-file-name)
+           (stringp filename)
+           (string-match "\\`sprite:\\([^:]+\\):\\(/.*\\)\\'" filename))
+      ;; Return the properly formatted TRAMP path without expanding
+      (format "/sprite:%s:%s" (match-string 1 filename) (match-string 2 filename)))
+
+     ;; Not our format, pass through
+     (t
       (let ((file-name-handler-alist
              (rassq-delete-all 'sprite-tramp-rewrite-handler
                                (copy-alist file-name-handler-alist))))
-        (apply operation args)))))
+        (apply operation args))))))
 
 ;;;###autoload
 (defun sprite-tramp-register-file-name-handler ()
@@ -123,7 +132,7 @@ This must be called before TRAMP's handler to intercept sprite: prefixes."
     (delete-directory . sprite-tramp-handle-delete-directory)
     (delete-file . sprite-tramp-handle-delete-file)
     (directory-file-name . tramp-handle-directory-file-name)
-    (directory-files . tramp-handle-directory-files)
+    (directory-files . sprite-tramp-handle-directory-files)
     (directory-files-and-attributes . sprite-tramp-handle-directory-files-and-attributes)
     (dired-compress-file . ignore)
     (dired-uncache . tramp-handle-dired-uncache)
@@ -131,7 +140,7 @@ This must be called before TRAMP's handler to intercept sprite: prefixes."
     (file-accessible-directory-p . tramp-handle-file-accessible-directory-p)
     (file-acl . ignore)
     (file-attributes . sprite-tramp-handle-file-attributes)
-    (file-directory-p . tramp-handle-file-directory-p)
+    (file-directory-p . sprite-tramp-handle-file-directory-p)
     (file-equal-p . tramp-handle-file-equal-p)
     (file-executable-p . sprite-tramp-handle-file-executable-p)
     (file-exists-p . sprite-tramp-handle-file-exists-p)
@@ -156,7 +165,7 @@ This must be called before TRAMP's handler to intercept sprite: prefixes."
     (file-selinux-context . ignore)
     (file-symlink-p . sprite-tramp-handle-file-symlink-p)
     (file-system-info . ignore)
-    (file-truename . tramp-handle-file-truename)
+    (file-truename . sprite-tramp-handle-file-truename)
     (file-writable-p . sprite-tramp-handle-file-writable-p)
     (find-backup-file-name . tramp-handle-find-backup-file-name)
     (insert-directory . sprite-tramp-handle-insert-directory)
@@ -164,12 +173,12 @@ This must be called before TRAMP's handler to intercept sprite: prefixes."
     (list-system-processes . ignore)
     (load . tramp-handle-load)
     (lock-file . ignore)
-    (make-auto-save-file-name . tramp-handle-make-auto-save-file-name)
+    (make-auto-save-file-name . sprite-tramp-handle-make-auto-save-file-name)
     (make-directory . sprite-tramp-handle-make-directory)
     (make-nearby-temp-file . tramp-handle-make-nearby-temp-file)
     (make-process . ignore)
     (make-symbolic-link . ignore)
-    (process-file . ignore)
+    (process-file . sprite-tramp-handle-process-file)
     (rename-file . sprite-tramp-handle-rename-file)
     (set-file-acl . ignore)
     (set-file-modes . sprite-tramp-handle-set-file-modes)
@@ -240,8 +249,14 @@ For now, uses the default org.  Could be extended to look up sprite ownership."
 (defvar sprite-tramp--attr-cache (make-hash-table :test 'equal)
   "Cache for file attributes.  Key is (sprite . path), value is (time . attrs).")
 
-(defconst sprite-tramp--cache-ttl 5
-  "Cache TTL in seconds.")
+(defvar sprite-tramp--dir-cache (make-hash-table :test 'equal)
+  "Cache for directory listings.  Key is (sprite . path), value is (time . entries).")
+
+(defconst sprite-tramp--attr-cache-ttl 2
+  "Attribute cache TTL in seconds.")
+
+(defconst sprite-tramp--dir-cache-ttl 3
+  "Directory listing cache TTL in seconds.")
 
 (defun sprite-tramp--cache-key (sprite path)
   "Create cache key for SPRITE and PATH."
@@ -253,11 +268,30 @@ For now, uses the default org.  Could be extended to look up sprite ownership."
     (when entry
       (let ((cached-time (car entry))
             (attrs (cdr entry)))
-        (if (< (- (float-time) cached-time) sprite-tramp--cache-ttl)
+        (if (< (- (float-time) cached-time) sprite-tramp--attr-cache-ttl)
             attrs
           ;; Expired
           (remhash (sprite-tramp--cache-key sprite path) sprite-tramp--attr-cache)
           nil)))))
+
+(defun sprite-tramp--dir-cache-get (sprite path)
+  "Get cached directory listing for PATH on SPRITE, or nil if expired/missing."
+  (let ((entry (gethash (sprite-tramp--cache-key sprite path) sprite-tramp--dir-cache)))
+    (when entry
+      (let ((cached-time (car entry))
+            (response (cdr entry)))
+        (if (< (- (float-time) cached-time) sprite-tramp--dir-cache-ttl)
+            response
+          ;; Expired
+          (remhash (sprite-tramp--cache-key sprite path) sprite-tramp--dir-cache)
+          nil)))))
+
+(defun sprite-tramp--dir-cache-put (sprite path response)
+  "Cache directory listing RESPONSE for PATH on SPRITE."
+  (puthash (sprite-tramp--cache-key sprite path)
+           (cons (float-time) response)
+           sprite-tramp--dir-cache)
+  response)
 
 (defun sprite-tramp--cache-put (sprite path attrs)
   "Cache ATTRS for PATH on SPRITE."
@@ -272,15 +306,23 @@ For now, uses the default org.  Could be extended to look up sprite ownership."
 
 (defun sprite-tramp--entry-to-attributes (entry)
   "Convert API ENTRY to Emacs file-attributes format.
-ENTRY is an alist with keys: name, path, type, size, mode, modTime, isDir."
+ENTRY is an alist with keys: name, path, type, size, mode, modTime, isDir, linkTarget."
   (let* ((is-dir (eq (alist-get 'isDir entry) t))
+         (entry-type (alist-get 'type entry))
+         (is-symlink (string= entry-type "symlink"))
+         (link-target (alist-get 'linkTarget entry))
          (size (or (alist-get 'size entry) 0))
          (mode-str (or (alist-get 'mode entry) "644"))
          (mode (sprite-api--parse-mode mode-str))
-         (mtime (sprite-api--parse-time (alist-get 'modTime entry))))
+         (mtime (sprite-api--parse-time (alist-get 'modTime entry)))
+         ;; Type: t=dir, nil=file, string=symlink target
+         (file-type (cond
+                     (is-symlink (or link-target "?"))
+                     (is-dir t)
+                     (t nil))))
     ;; file-attributes format:
     ;; (type links uid gid atime mtime ctime size mode gid-change inode device)
-    (list (if is-dir t nil)       ; type: t=dir, nil=file, string=symlink target
+    (list file-type               ; type: t=dir, nil=file, string=symlink target
           1                        ; links
           0                        ; uid
           0                        ; gid
@@ -307,23 +349,51 @@ ID-FORMAT specifies the format for uid/gid (ignored for now)."
          (path (if (and (> (length localname) 1)
                         (string-suffix-p "/" localname))
                    (substring localname 0 -1)
-                 localname)))
-    ;; Check cache first
+                 localname))
+         (parent-dir (unless (string= path "/")
+                       (file-name-directory (directory-file-name path))))
+         (basename (file-name-nondirectory (directory-file-name path))))
+    ;; Check attribute cache first
     (or (sprite-tramp--cache-get sprite path)
+        ;; Check if parent directory listing is cached
+        (when parent-dir
+          (let ((cached-dir (sprite-tramp--dir-cache-get sprite parent-dir)))
+            (when cached-dir
+              (let* ((entries (alist-get 'entries cached-dir))
+                     (entry (seq-find (lambda (e) (string= (alist-get 'name e) basename))
+                                      entries)))
+                (when entry
+                  (let ((attrs (sprite-tramp--entry-to-attributes entry)))
+                    (sprite-tramp--cache-put sprite path attrs)
+                    attrs))))))
         ;; Fetch from API
         (let ((token (sprite-tramp--get-token-for-sprite sprite)))
           (when token
-            (let ((response (sprite-api-fs-list sprite token path)))
-              (when response
-                (let ((entries (alist-get 'entries response)))
-                  (when (and entries (> (length entries) 0))
-                    (let ((attrs (sprite-tramp--entry-to-attributes (car entries))))
-                      (sprite-tramp--cache-put sprite path attrs)
-                      attrs))))))))))
+            (if (string= path "/")
+                ;; Special case for root: synthesize attributes
+                (list t 1 0 0 (current-time) (current-time) (current-time)
+                      4096 #o755 nil 0 0)
+              ;; For other paths, list parent directory and find our entry
+              (let ((response (sprite-api-fs-list sprite token (or parent-dir "/"))))
+                (when response
+                  ;; Cache the parent directory listing
+                  (sprite-tramp--dir-cache-put sprite (or parent-dir "/") response)
+                  (let* ((entries (alist-get 'entries response))
+                         (entry (seq-find (lambda (e) (string= (alist-get 'name e) basename))
+                                          entries)))
+                    (when entry
+                      (let ((attrs (sprite-tramp--entry-to-attributes entry)))
+                        (sprite-tramp--cache-put sprite path attrs)
+                        attrs)))))))))))
 
 (defun sprite-tramp-handle-file-exists-p (filename)
   "Check if FILENAME exists on the sprite."
   (not (null (sprite-tramp-handle-file-attributes filename))))
+
+(defun sprite-tramp-handle-file-directory-p (filename)
+  "Check if FILENAME is a directory on the sprite."
+  (let ((attrs (sprite-tramp-handle-file-attributes filename)))
+    (and attrs (eq t (car attrs)))))
 
 (defun sprite-tramp-handle-file-readable-p (filename)
   "Check if FILENAME is readable on the sprite."
@@ -357,9 +427,31 @@ Returns t if the file exists and is writable, or if parent directory exists."
         (not (zerop (logand mode #o111)))))))
 
 (defun sprite-tramp-handle-file-symlink-p (filename)
-  "Check if FILENAME is a symlink on the sprite."
-  ;; API doesn't distinguish symlinks yet
-  nil)
+  "Check if FILENAME is a symlink on the sprite.
+Returns the link target if it's a symlink, nil otherwise."
+  (let ((attrs (sprite-tramp-handle-file-attributes filename)))
+    (when attrs
+      (let ((file-type (car attrs)))
+        ;; If file-type is a string, it's a symlink and the string is the target
+        (when (stringp file-type)
+          file-type)))))
+
+(defun sprite-tramp-handle-file-truename (filename)
+  "Return the true name of FILENAME, resolving symlinks.
+Uses exec readlink -f for proper resolution."
+  (let* ((vec (tramp-dissect-file-name filename))
+         (sprite (tramp-file-name-host vec))
+         (localname (tramp-file-name-localname vec))
+         (token (sprite-tramp--get-token-for-sprite sprite)))
+    (if (and token (sprite-tramp-handle-file-exists-p filename))
+        ;; Use readlink -f to resolve symlinks
+        (let ((result (string-trim
+                       (sprite-api-exec sprite token
+                                        (list "readlink" "-f" localname)))))
+          (if (and result (not (string-empty-p result)))
+              (format "/sprite:%s:%s" sprite result)
+            filename))
+      filename)))
 
 (defun sprite-tramp-handle-file-modes (filename &optional flag)
   "Return mode bits of FILENAME as an integer.
@@ -368,6 +460,14 @@ FLAG is ignored for now."
     (if attrs
         (nth 8 attrs)
       #o644)))  ; Default if not found
+
+(defun sprite-tramp-handle-directory-files
+    (directory &optional full match nosort count)
+  "Return a list of names of files in DIRECTORY.
+FULL, MATCH, NOSORT, COUNT have standard meanings."
+  (let ((entries (sprite-tramp-handle-directory-files-and-attributes
+                  directory full match nosort nil count)))
+    (mapcar #'car entries)))
 
 (defun sprite-tramp-handle-directory-files-and-attributes
     (directory &optional full match nosort id-format count)
@@ -379,7 +479,12 @@ FULL, MATCH, NOSORT, ID-FORMAT, COUNT have standard meanings."
          (token (sprite-tramp--get-token-for-sprite sprite))
          (result '()))
     (when token
-      (let ((response (sprite-api-fs-list sprite token localname)))
+      ;; Check directory cache first
+      (let ((response (or (sprite-tramp--dir-cache-get sprite localname)
+                          (let ((fresh (sprite-api-fs-list sprite token localname)))
+                            (when fresh
+                              (sprite-tramp--dir-cache-put sprite localname fresh))
+                            fresh))))
         (when response
           (let ((entries (alist-get 'entries response)))
             ;; Add . and .. entries
@@ -423,7 +528,12 @@ FULL, MATCH, NOSORT, ID-FORMAT, COUNT have standard meanings."
          (token (sprite-tramp--get-token-for-sprite sprite))
          (result '()))
     (when token
-      (let ((response (sprite-api-fs-list sprite token localname)))
+      ;; Use cached directory listing if available
+      (let ((response (or (sprite-tramp--dir-cache-get sprite localname)
+                          (let ((fresh (sprite-api-fs-list sprite token localname)))
+                            (when fresh
+                              (sprite-tramp--dir-cache-put sprite localname fresh))
+                            fresh))))
         (when response
           (dolist (entry (alist-get 'entries response))
             (let ((name (alist-get 'name entry))
@@ -431,6 +541,20 @@ FULL, MATCH, NOSORT, ID-FORMAT, COUNT have standard meanings."
               (when (string-prefix-p filename name)
                 (push (if is-dir (concat name "/") name) result)))))))
     (nreverse result)))
+
+(defun sprite-tramp-handle-make-auto-save-file-name ()
+  "Return a file name for auto-saving the current buffer.
+Uses local temp directory to avoid prompts."
+  (let ((buffer-file-name (buffer-file-name)))
+    (when buffer-file-name
+      (let* ((vec (tramp-dissect-file-name buffer-file-name))
+             (sprite (tramp-file-name-host vec))
+             (localname (tramp-file-name-localname vec))
+             ;; Create a unique local filename based on sprite and path
+             (hash (md5 (format "%s:%s" sprite localname)))
+             (base (file-name-nondirectory localname))
+             (auto-save-name (format "#%s-%s#" base (substring hash 0 8))))
+        (expand-file-name auto-save-name temporary-file-directory)))))
 
 (defun sprite-tramp-handle-file-local-copy (filename)
   "Create a local copy of FILENAME.
@@ -508,7 +632,12 @@ SWITCHES, WILDCARD, FULL-DIRECTORY-P have standard meanings."
          (localname (tramp-file-name-localname vec))
          (token (sprite-tramp--get-token-for-sprite sprite)))
     (when token
-      (let ((response (sprite-api-fs-list sprite token localname)))
+      ;; Use cached directory listing if available
+      (let ((response (or (sprite-tramp--dir-cache-get sprite localname)
+                          (let ((fresh (sprite-api-fs-list sprite token localname)))
+                            (when fresh
+                              (sprite-tramp--dir-cache-put sprite localname fresh))
+                            fresh))))
         (when response
           (let ((entries (alist-get 'entries response))
                 (total-blocks 0))
@@ -523,21 +652,30 @@ SWITCHES, WILDCARD, FULL-DIRECTORY-P have standard meanings."
             (dolist (entry entries)
               (let* ((name (alist-get 'name entry))
                      (is-dir (eq (alist-get 'isDir entry) t))
+                     (entry-type (alist-get 'type entry))
+                     (is-symlink (string= entry-type "symlink"))
+                     (link-target (alist-get 'linkTarget entry))
                      (size (or (alist-get 'size entry) 0))
                      (mode-str (or (alist-get 'mode entry) "644"))
                      (mode (sprite-api--parse-mode mode-str))
                      (mtime (sprite-api--parse-time (alist-get 'modTime entry)))
-                     (time-str (format-time-string "%b %e %H:%M" mtime)))
+                     (time-str (format-time-string "%b %e %H:%M" mtime))
+                     (display-name (if (and is-symlink link-target)
+                                       (format "%s -> %s" name link-target)
+                                     name)))
                 (insert (format "%s  1 root root %8d %s %s\n"
-                                (sprite-tramp--mode-to-string mode is-dir)
+                                (sprite-tramp--mode-to-string mode is-dir is-symlink)
                                 size
                                 time-str
-                                name))))))))))
+                                display-name))))))))))
 
-(defun sprite-tramp--mode-to-string (mode is-dir)
+(defun sprite-tramp--mode-to-string (mode is-dir &optional is-symlink)
   "Convert MODE integer to ls-style mode string.
-IS-DIR indicates if this is a directory."
-  (let ((type (if is-dir "d" "-"))
+IS-DIR indicates if this is a directory.
+IS-SYMLINK indicates if this is a symbolic link."
+  (let ((type (cond (is-symlink "l")
+                    (is-dir "d")
+                    (t "-")))
         (ur (if (> (logand mode #o400) 0) "r" "-"))
         (uw (if (> (logand mode #o200) 0) "w" "-"))
         (ux (if (> (logand mode #o100) 0) "x" "-"))
@@ -555,11 +693,23 @@ IS-DIR indicates if this is a directory."
 
 (defun sprite-tramp--invalidate-cache (sprite path)
   "Invalidate cache for PATH on SPRITE and its parent directory."
+  ;; Clear attribute cache
   (remhash (sprite-tramp--cache-key sprite path) sprite-tramp--attr-cache)
-  ;; Also invalidate parent directory
+  ;; Clear directory cache for the path itself (if it's a directory)
+  (remhash (sprite-tramp--cache-key sprite path) sprite-tramp--dir-cache)
+  ;; Also invalidate parent directory caches
   (let ((parent (file-name-directory (directory-file-name path))))
     (when parent
-      (remhash (sprite-tramp--cache-key sprite parent) sprite-tramp--attr-cache))))
+      (remhash (sprite-tramp--cache-key sprite parent) sprite-tramp--attr-cache)
+      (remhash (sprite-tramp--cache-key sprite parent) sprite-tramp--dir-cache))))
+
+(defun sprite-tramp-clear-caches ()
+  "Clear all sprite-tramp caches.
+Useful for debugging or forcing fresh data."
+  (interactive)
+  (clrhash sprite-tramp--attr-cache)
+  (clrhash sprite-tramp--dir-cache)
+  (message "Sprite-tramp caches cleared"))
 
 ;;; ============================================================
 ;;; Write Operations
@@ -755,6 +905,49 @@ FLAG is ignored."
     (sprite-api-fs-chmod sprite token localname mode-str nil)
     ;; Invalidate cache
     (sprite-tramp--invalidate-cache sprite localname)))
+
+(defun sprite-tramp-handle-process-file
+    (program &optional infile buffer display &rest args)
+  "Run PROGRAM with ARGS on the sprite, with input from INFILE.
+Output goes to BUFFER.  DISPLAY is ignored.
+Returns exit code (always 0 for now, since exec API doesn't return exit codes)."
+  (let* ((vec (tramp-dissect-file-name default-directory))
+         (sprite (tramp-file-name-host vec))
+         (localname (tramp-file-name-localname vec))
+         (token (sprite-tramp--get-token-for-sprite sprite))
+         (stdin nil))
+    (unless token
+      (signal 'file-error (list "Cannot get token for sprite" sprite)))
+    ;; Read stdin from INFILE if specified
+    (when infile
+      (if (tramp-tramp-file-p infile)
+          ;; Remote file
+          (setq stdin (sprite-api-fs-read sprite token
+                                          (tramp-file-name-localname
+                                           (tramp-dissect-file-name infile))))
+        ;; Local file
+        (with-temp-buffer
+          (insert-file-contents infile)
+          (setq stdin (buffer-string)))))
+    ;; Execute command
+    (let* ((cmd (cons program args))
+           (output (sprite-api-exec sprite token cmd stdin localname)))
+      ;; Handle BUFFER argument
+      (cond
+       ((bufferp buffer)
+        (with-current-buffer buffer
+          (insert output)))
+       ((and (consp buffer) (bufferp (car buffer)))
+        ;; (BUFFER STDERR-FILE)
+        (with-current-buffer (car buffer)
+          (insert output)))
+       ((eq buffer t)
+        (insert output))
+       ((stringp buffer)
+        (with-current-buffer (get-buffer-create buffer)
+          (insert output))))
+      ;; Return exit code (always 0 for now)
+      0)))
 
 (defgroup sprite-tramp nil
   "TRAMP integration for Sprites."

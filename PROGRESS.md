@@ -1,6 +1,6 @@
 # PROGRESS.md — Implementation Status
 
-## Current Status: Stage 3 Complete (Write/Save + Directory Creation)
+## Current Status: Stage 4 Complete (Dired + Caching + Exec)
 
 ### Completed
 
@@ -138,6 +138,39 @@ API errors are mapped to proper Emacs error forms:
 - [x] Reopen file and confirm persistence
 - [ ] `C-x C-w` (write-file) into new directory path works
 
+### Stage 4 Bugs Fixed
+
+**Bug 1: `sprite:name:/path` (no leading /) didn't work**
+- Symptom: `C-x d sprite:demosprite:/` hung
+- Cause: `expand-file-name` expanded it as a relative path before our handler saw it
+- Fix: Added special handling for `expand-file-name` in `sprite-tramp-rewrite-handler` to catch `sprite:` prefix early
+
+**Bug 2: `directory-files` returned empty**
+- Symptom: dired showed files but couldn't navigate into directories
+- Cause: `tramp-handle-directory-files` wasn't working with our method
+- Fix: Implemented our own `sprite-tramp-handle-directory-files`
+
+**Bug 3: `file-directory-p` returned nil for directories**
+- Symptom: Can't enter directories in dired
+- Cause: `tramp-handle-file-directory-p` wasn't working with our method
+- Fix: Implemented our own `sprite-tramp-handle-file-directory-p`
+
+**Bug 4: `file-attributes` for directories returned wrong type**
+- Symptom: `/etc` showed as file not directory
+- Cause: API `/fs/list` for `/etc` returns contents OF /etc, not attributes OF /etc itself
+- Fix: `file-attributes` now lists PARENT directory to find the entry's attributes
+
+**Bug 5: `sprite org list` and `sprite api` ran on every operation**
+- Symptom: Slow performance, multiple CLI invocations
+- Fix: Added `sprite-api--orgs-cache` to cache org list; token was already cached
+
+**Bug 6: Exec API returned framed output with control characters**
+- Symptom: `file-truename` returned path with `^A` and newline at end, breaking `find-file`
+- Cause: Exec API returns framed output: SOH (0x01) prefix + stdout + ETX (0x03) + null
+- Fix: Added `sprite-api--strip-exec-framing` to strip framing bytes from exec output
+
+---
+
 ### Stage 3 Bugs Fixed
 
 **Bug 1: TRAMP foreign handler alist naming convention**
@@ -157,10 +190,50 @@ API errors are mapped to proper Emacs error forms:
 
 ---
 
+## Stage 4 Features
+
+### Dual-Layer Caching
+- **Attribute cache**: 2-second TTL for file-attributes
+- **Directory listing cache**: 3-second TTL for /fs/list responses
+- `file-attributes` checks directory cache first (avoids redundant API calls when dired lists a directory then queries each file)
+- Cache invalidation on all write operations (both attribute and directory caches)
+- `sprite-tramp-clear-caches` interactive command for debugging
+
+### Symlink Support
+- `file-symlink-p` returns link target from API response type field
+- `file-truename` uses `exec readlink -f` for full symlink resolution
+- Dired displays symlinks with `l` type indicator and `-> target` notation
+- `sprite-tramp--entry-to-attributes` handles symlink entries
+
+### Process Execution
+- `process-file` implemented via `/exec` HTTP endpoint
+- Supports `M-x compile`, `M-x grep`, and other remote process operations
+- Handles INFILE for stdin, BUFFER for output
+- Working directory passed to exec API
+
+### Dired Operations
+All dired operations should now work:
+- `D` (delete) → `sprite-tramp-handle-delete-file`
+- `R` (rename) → `sprite-tramp-handle-rename-file`
+- `C` (copy) → `sprite-tramp-handle-copy-file`
+- `g` (refresh) → Uses cached listing with 3s TTL, doesn't hammer API
+
+### User Test Checklist
+- [ ] `C-x d sprite:my-sprite:/` shows directory listing
+- [ ] `D` deletes a file
+- [ ] `R` renames a file
+- [ ] `C` copies a file
+- [ ] `g` refreshes listing without hanging
+- [ ] Rapid `g` refreshes don't hammer API (check with M-x toggle-debug-on-error or network monitor)
+- [ ] `M-: (file-attributes "sprite:my-sprite:/etc/passwd")` returns plausible values
+- [ ] `M-x compile` with a command works on remote sprite
+
+---
+
 ## Next Steps
 
-1. **Exec Support** — `process-file` via `/exec` HTTP endpoint
-2. **File Watch** — `file-notify` via `/fs/watch` WebSocket
+1. **File Watch** — `file-notify` via `/fs/watch` WebSocket (auto-revert support)
+2. **Interactive Shell** — `start-file-process` via `/exec` WebSocket for shells
 
 ---
 
@@ -168,7 +241,7 @@ API errors are mapped to proper Emacs error forms:
 
 | File | Purpose | Status |
 |------|---------|--------|
-| `sprite-tramp.el` | Main package, TRAMP integration | Stage 3 complete (read/write) |
+| `sprite-tramp.el` | Main package, TRAMP integration | Stage 4 complete (dired/caching/exec) |
 | `sprite-api.el` | HTTP API client | Complete (read/write/exec) |
 | `sprite-fs.el` | FS endpoint mappings | Merged into sprite-api.el |
 | `sprite-exec.el` | Command exec support | Basic exec in sprite-api.el |
