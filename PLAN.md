@@ -320,7 +320,79 @@ This is the difference between “remote files work” and “remote dev environ
 
 ---
 
-## 17. Open questions (to resolve while implementing, but plan-worthy)
+## 17. TRAMP Debugging Approach
+
+**"I'm scared of TRAMP internals"** — work like this:
+
+1. Turn on `tramp-verbose` 10, reproduce the failing operation once.
+2. Find the first `tramp-handle-FOO` that gets invoked for your method.
+3. Implement exactly that FOO handler for sprite.
+4. Repeat.
+
+This turns "understand TRAMP" into a finite list of primitives you can knock down one by one.
+
+**Rule of thumb:** Make `file-attributes` and `directory-files-and-attributes` good early. Everything else gets easier.
+
+---
+
+## 17a. Lessons Learned: Debugging Emacs and TRAMP
+
+Hard-won knowledge from implementing sprite-tramp:
+
+### TRAMP Foreign Handler Naming Convention
+
+`tramp-register-foreign-file-name-handler` expects a strict naming convention:
+- If your handler is `foo-file-name-handler`, TRAMP looks for `foo-file-name-handler-alist`
+- If you name it `foo-foreign-file-name-handler`, TRAMP looks for `foo-foreign-file-name-handler-alist`
+
+**The alist name is derived from the handler function name.** Don't fight this—just name things consistently.
+
+### The `insert-file-contents` Contract for New Files
+
+When `find-file` opens a non-existent file, Emacs still calls `insert-file-contents`. Your handler MUST:
+1. **Not signal an error** for missing files (catch `file-missing` / 404)
+2. **Always set `buffer-file-name`** when the `visit` argument is non-nil
+3. **Return `(filename 0)`** for empty/new files
+
+If you signal an error or fail to set `buffer-file-name`, Emacs will call `file-truename(nil)` and explode with `Wrong type argument: arrayp, nil`.
+
+### HTTP Error Handling in API Clients
+
+Raw HTTP clients (like `url-retrieve-synchronously`) don't check status codes by default. You get the body regardless of whether it's a 200 or 404. Always:
+1. Parse the status line: `(looking-at "HTTP/[0-9.]+ \\([0-9]+\\)")`
+2. Check `(>= status-code 400)` before treating body as success
+3. Map HTTP errors to appropriate Emacs signals (`file-missing`, `file-error`, etc.)
+
+### Testing TRAMP Methods
+
+Byte-compilation catches some issues but not runtime TRAMP interactions. Always test with:
+```bash
+emacs --batch -L . --eval "(require 'your-package)" 2>&1
+```
+
+For interactive testing, use `emacs -nw -Q` (no config) to avoid interference from user config. Test the actual `find-file` flow, not just individual functions.
+
+### Error Signal Hierarchy
+
+Emacs file errors have a hierarchy. Use the right one:
+- `file-missing` — file doesn't exist (subtype of `file-error`)
+- `file-already-exists` — for `mustbenew` violations
+- `file-error` — generic file operation failure
+
+`condition-case` can catch `file-missing` separately from `file-error`, which is useful for distinguishing "new file" from "real error".
+
+### Debugging Cryptic TRAMP Errors
+
+When you see errors like `void-variable` or `wrong-type-argument` during TRAMP operations:
+1. Check the backtrace for which TRAMP handler is involved
+2. Look at what that handler expects from your code
+3. The bug is usually in the contract between your handler and TRAMP's expectations
+
+TRAMP assumes handlers follow very specific conventions. Read the docstrings for `tramp-handle-*` functions you're delegating to.
+
+---
+
+## 18. Open questions (to resolve while implementing, but plan-worthy)
 
 * Do FS endpoints require Sprite to be “running”, or do they wake it implicitly?
 * Exact error codes for “sprite asleep / provisioning / suspended”.

@@ -1,6 +1,6 @@
 # PROGRESS.md — Implementation Status
 
-## Current Status: Hello-World Complete
+## Current Status: Stage 3 Complete (Write/Save + Directory Creation)
 
 ### Completed
 
@@ -13,42 +13,154 @@
   - `sprite-api-get-token` — Extract Bearer token from `sprite api -o ORG / -v`
   - `sprite-api--request` — Generic HTTP request using `url.el`
   - `sprite-api-list-sprites` — GET `/v1/sprites` to list all sprites
+  - `sprite-api-fs-list` — GET `/fs/list` for directory listings
+  - `sprite-api-fs-read` — GET `/fs/read` for file contents
+  - `sprite-api-fs-write` — PUT `/fs/write` for file writes
+  - `sprite-api-fs-delete` — DELETE `/fs/delete` for file/directory deletion
+  - `sprite-api-fs-rename` — POST `/fs/rename` for moving files
+  - `sprite-api-fs-copy` — POST `/fs/copy` for copying files
+  - `sprite-api-fs-chmod` — POST `/fs/chmod` for changing permissions
+  - `sprite-api-exec` — POST `/exec` for running commands (used for mkdir)
+  - `sprite-api--check-response-error` — Error mapping to Emacs file-error forms
 
-- [x] **Hello-world command** (`sprite-tramp.el`)
-  - `M-x sprite-list-sprites` — Lists all sprites across all orgs in a buffer
+- [x] **Stage 1: TRAMP Method Registration**
+  - `sprite` method registered in `tramp-methods`
+  - `sprite-tramp-file-name-p` predicate for foreign handler dispatch
+  - `sprite-tramp-file-name-handler` dispatcher with full operation alist
 
-### Tested
+- [x] **Stage 2: Read-Only FS Operations**
+  - `file-attributes` — Real attributes from `/fs/list` with caching
+  - `file-exists-p` — Via file-attributes
+  - `file-readable-p`, `file-executable-p`, `file-modes` — From attributes
+  - `directory-files-and-attributes` — Full directory listing from `/fs/list`
+  - `file-name-all-completions` — Tab completion support
+  - `insert-file-contents` — Read file via `/fs/read`
+  - `file-local-copy` — Create temp copy via `/fs/read`
+  - `insert-directory` — Dired support with proper ls-style output
+  - Attribute caching with 5-second TTL
+
+- [x] **Stage 3: Write/Save + Directory Creation**
+  - `write-region` — Full implementation with append/visit semantics, mkdir=true for parent dirs
+  - `make-directory` — Via exec `mkdir -p` for PARENTS support
+  - `delete-file` — Via `/fs/delete`
+  - `delete-directory` — Via `/fs/delete` with recursive support
+  - `rename-file` — Via `/fs/rename` (same-sprite only)
+  - `copy-file` — Via `/fs/copy` (same-sprite) or read+write (cross-sprite/local)
+  - `set-file-modes` — Via `/fs/chmod`
+  - `file-writable-p` — Now returns proper writable status based on mode bits
+  - Cache invalidation on all write operations
+
+### Stage 2 Tests Passed
 
 ```
-$ emacs --batch -L . -l sprite-api -l sprite-tramp --eval '(sprite-list-sprites) ...'
+=== Testing sprite-tramp read-only implementation ===
 
-Sprites
-======================================================================
+Test 1: file-attributes on /etc/passwd
+  PASS: Got attributes
+  Type: nil
+  Size: 931
+  Mode: 644
 
-Org: thomas-ptacek
-----------------------------------------------------------------------
-  brakwich             warm       https://brakwich-jpn.sprites.app
-  demosprite           warm       https://demosprite-jpn.sprites.app
-  giffwd               cold       https://giffwd-jpn.sprites.app
-  playlistbot3000      warm       https://playlistbot3000-jpn.sprites.app
-  slack-hearts         running    https://slack-hearts-jpn.sprites.app
-  throw-4              warm       https://throw-4-jpn.sprites.app
-  tqbf-web-1           warm       https://tqbf-web-1-jpn.sprites.app
-  tqbfslop             warm       https://tqbfslop-jpn.sprites.app
+Test 2: file-exists-p
+  /etc/passwd exists: t
+  /nonexistent exists: nil
+
+Test 3: directory-files-and-attributes on /etc
+  PASS: Got 5 entries (limited to 5)
+
+Test 4: insert-file-contents on /etc/hostname
+  PASS: Inserted 1 bytes
+
+Test 5: find-file on /etc/passwd
+  PASS: Opened buffer passwd
+  Buffer size: 931 bytes
+  First line: root:x:0:0:root:/root:/bin/bash
+
+=== Tests Complete ===
+```
+
+### Dired Works
+
+```
+=== Testing dired on sprite ===
+
+PASS: Opened dired buffer
+Buffer name: etc
+
+First 20 lines:
+    /sprite:demosprite:/:
+    wildcard etc
+    drwxr-xr-x  2 root root 4096 Jan  1 00:00 .
+    drwxr-xr-x  2 root root 4096 Jan  1 00:00 ..
+    -rw-------  1 root root        0 Sep 30 21:03 .pwd.lock
+    drwxr-xr-x  1 root root     4096 Jan 13 16:35 X11
+    -rw-r--r--  1 root root     3444 Aug 26 04:15 adduser.conf
+    ...
+```
+
+### Usage
+
+```elisp
+;; Open a file
+(find-file "/sprite:demosprite:/etc/passwd")
+
+;; Browse with dired
+(dired "/sprite:demosprite:/etc")
+
+;; Check attributes
+(file-attributes "/sprite:demosprite:/etc/passwd")
+
+;; List sprites
+M-x sprite-list-sprites
 ```
 
 ---
 
-## Next Steps (from PLAN.md)
+## Stage 3 Features
 
-1. **TRAMP method registration** — Define `"sprite"` method, filename rewriting
-2. **FS operations** — Map Emacs file primitives to `/fs/*` endpoints:
-   - `insert-file-contents` → `GET /fs/read`
-   - `write-region` → `PUT /fs/write`
-   - `directory-files` → `GET /fs/list`
-   - `delete-file`, `rename-file`, `copy-file` → corresponding `/fs/*` endpoints
-3. **File attributes** — Best-effort from `/fs/list`, optional `stat` fallback via `/exec`
-4. **Caching** — Directory listing cache, attribute cache, token cache
+### Write Region Semantics
+- **APPEND**: If API can't append, emulates via read+concat+write
+- **VISIT**: Properly sets buffer-file-name and clears modified flag
+- **MUSTBENEW**: Signals `file-already-exists` if file exists
+- **Parent directories**: Automatically created via `mkdir=true`
+
+### Error Mapping
+API errors are mapped to proper Emacs error forms:
+- `ENOENT` / "not found" → `(file-missing ...)`
+- `EACCES` / "permission" → `(file-error "Permission denied" ...)`
+- "not a directory" → `(file-error "Not a directory" ...)`
+- "directory not empty" → `(file-error "Directory not empty" ...)`
+- "already exists" → `(file-already-exists ...)`
+
+### User Test Checklist
+- [x] `M-x find-file` → `sprite:demosprite:/home/sprite/testfile.txt`
+- [x] Type stuff, `C-x C-s` saves without prompts
+- [x] Reopen file and confirm persistence
+- [ ] `C-x C-w` (write-file) into new directory path works
+
+### Stage 3 Bugs Fixed
+
+**Bug 1: TRAMP foreign handler alist naming convention**
+- Symptom: `void-variable sprite-tramp-foreign-file-name-handler-alist` on load
+- Cause: `tramp-register-foreign-file-name-handler` derives the alist variable name from the handler function name
+- Fix: Renamed prefix rewriter to `sprite-tramp-rewrite-handler`, kept TRAMP dispatcher as `sprite-tramp-file-name-handler` so TRAMP finds `sprite-tramp-file-name-handler-alist`
+
+**Bug 2: API errors returned as raw JSON**
+- Symptom: Opening non-existent file showed raw JSON error in buffer
+- Cause: `sprite-api-fs-read` didn't check HTTP status codes
+- Fix: Added status code checking and proper `file-missing` signal for 404 responses
+
+**Bug 3: `insert-file-contents` didn't handle missing files**
+- Symptom: `Wrong type argument: arrayp, nil` when opening new file
+- Cause: Error from API propagated up, `buffer-file-name` never set, `file-truename(nil)` called
+- Fix: Wrap read in `condition-case`, treat 404/not-found as empty new file (set content=nil, size=0), always set `buffer-file-name` when visiting
+
+---
+
+## Next Steps
+
+1. **Exec Support** — `process-file` via `/exec` HTTP endpoint
+2. **File Watch** — `file-notify` via `/fs/watch` WebSocket
 
 ---
 
@@ -56,8 +168,8 @@ Org: thomas-ptacek
 
 | File | Purpose | Status |
 |------|---------|--------|
-| `sprite-tramp.el` | Main package, TRAMP integration | Started |
-| `sprite-api.el` | HTTP API client | Complete (basic) |
-| `sprite-fs.el` | FS endpoint mappings | Not started |
-| `sprite-exec.el` | Command exec support | Not started |
+| `sprite-tramp.el` | Main package, TRAMP integration | Stage 3 complete (read/write) |
+| `sprite-api.el` | HTTP API client | Complete (read/write/exec) |
+| `sprite-fs.el` | FS endpoint mappings | Merged into sprite-api.el |
+| `sprite-exec.el` | Command exec support | Basic exec in sprite-api.el |
 | `sprite-watch.el` | File watch via WebSocket | Not started |

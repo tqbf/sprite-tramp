@@ -39,7 +39,722 @@
 
 ;;; Code:
 
+(require 'tramp)
 (require 'sprite-api)
+
+;;; ============================================================
+;;; TRAMP Method Registration
+;;; ============================================================
+
+(defconst sprite-tramp-method "sprite"
+  "TRAMP method name for Sprite access.")
+
+;; Register the sprite method with TRAMP.
+;; We don't set login-program or remote-shell because we handle everything
+;; via HTTP API, not SSH.
+(add-to-list 'tramp-methods
+             `(,sprite-tramp-method
+               (tramp-login-program nil)
+               (tramp-login-args nil)
+               (tramp-remote-shell "/bin/sh")
+               (tramp-remote-shell-args ("-c"))))
+
+;;; ============================================================
+;;; Filename Handler (sprite:<name>:/path → /sprite:<name>:/path)
+;;; ============================================================
+
+(defconst sprite-tramp-file-name-regexp
+  "\\`sprite:\\([^:]+\\):\\(/.*\\)\\'"
+  "Regexp matching user-facing sprite file names.
+Group 1 is the sprite name, group 2 is the absolute path.")
+
+(defun sprite-tramp-rewrite-handler (operation &rest args)
+  "Handle file operations for sprite: prefix filenames.
+Rewrites sprite:<name>:/path to /sprite:<name>:/path and delegates to TRAMP.
+OPERATION is the file operation, ARGS are its arguments."
+  (let ((filename (car args)))
+    (if (and (stringp filename)
+             (string-match sprite-tramp-file-name-regexp filename))
+        ;; Rewrite to TRAMP format and re-invoke
+        (let* ((sprite-name (match-string 1 filename))
+               (path (match-string 2 filename))
+               (tramp-filename (format "/sprite:%s:%s" sprite-name path))
+               ;; Temporarily remove our handler to avoid infinite recursion
+               (file-name-handler-alist
+                (rassq-delete-all 'sprite-tramp-rewrite-handler
+                                  (copy-alist file-name-handler-alist))))
+          (apply operation tramp-filename (cdr args)))
+      ;; Not our format, pass through
+      (let ((file-name-handler-alist
+             (rassq-delete-all 'sprite-tramp-rewrite-handler
+                               (copy-alist file-name-handler-alist))))
+        (apply operation args)))))
+
+;;;###autoload
+(defun sprite-tramp-register-file-name-handler ()
+  "Register the sprite: filename handler.
+This must be called before TRAMP's handler to intercept sprite: prefixes."
+  (add-to-list 'file-name-handler-alist
+               (cons sprite-tramp-file-name-regexp
+                     #'sprite-tramp-rewrite-handler)))
+
+;; Auto-register on load
+;;;###autoload
+(sprite-tramp-register-file-name-handler)
+
+;;; ============================================================
+;;; TRAMP Foreign File Name Handler
+;;; ============================================================
+
+;; Predicate: check if this is a sprite method file
+(defsubst sprite-tramp-file-name-p (vec-or-filename)
+  "Check if VEC-OR-FILENAME is for the sprite method."
+  (when-let* ((vec (tramp-ensure-dissected-file-name vec-or-filename)))
+    (string= (tramp-file-name-method vec) sprite-tramp-method)))
+
+;; Handler alist: maps file operations to our handlers
+;; We use tramp-handle-* for things TRAMP can do generically,
+;; and sprite-tramp-handle-* for sprite-specific operations
+(defconst sprite-tramp-file-name-handler-alist
+  '((access-file . tramp-handle-access-file)
+    (add-name-to-file . tramp-handle-add-name-to-file)
+    (copy-directory . tramp-handle-copy-directory)
+    (copy-file . sprite-tramp-handle-copy-file)
+    (delete-directory . sprite-tramp-handle-delete-directory)
+    (delete-file . sprite-tramp-handle-delete-file)
+    (directory-file-name . tramp-handle-directory-file-name)
+    (directory-files . tramp-handle-directory-files)
+    (directory-files-and-attributes . sprite-tramp-handle-directory-files-and-attributes)
+    (dired-compress-file . ignore)
+    (dired-uncache . tramp-handle-dired-uncache)
+    (expand-file-name . tramp-handle-expand-file-name)
+    (file-accessible-directory-p . tramp-handle-file-accessible-directory-p)
+    (file-acl . ignore)
+    (file-attributes . sprite-tramp-handle-file-attributes)
+    (file-directory-p . tramp-handle-file-directory-p)
+    (file-equal-p . tramp-handle-file-equal-p)
+    (file-executable-p . sprite-tramp-handle-file-executable-p)
+    (file-exists-p . sprite-tramp-handle-file-exists-p)
+    (file-in-directory-p . tramp-handle-file-in-directory-p)
+    (file-local-copy . sprite-tramp-handle-file-local-copy)
+    (file-locked-p . tramp-handle-file-locked-p)
+    (file-modes . sprite-tramp-handle-file-modes)
+    (file-name-all-completions . sprite-tramp-handle-file-name-all-completions)
+    (file-name-as-directory . tramp-handle-file-name-as-directory)
+    (file-name-case-insensitive-p . tramp-handle-file-name-case-insensitive-p)
+    (file-name-completion . tramp-handle-file-name-completion)
+    (file-name-directory . tramp-handle-file-name-directory)
+    (file-name-nondirectory . tramp-handle-file-name-nondirectory)
+    (file-newer-than-file-p . tramp-handle-file-newer-than-file-p)
+    (file-notify-add-watch . ignore)
+    (file-notify-rm-watch . ignore)
+    (file-notify-valid-p . ignore)
+    (file-ownership-preserved-p . ignore)
+    (file-readable-p . sprite-tramp-handle-file-readable-p)
+    (file-regular-p . tramp-handle-file-regular-p)
+    (file-remote-p . tramp-handle-file-remote-p)
+    (file-selinux-context . ignore)
+    (file-symlink-p . sprite-tramp-handle-file-symlink-p)
+    (file-system-info . ignore)
+    (file-truename . tramp-handle-file-truename)
+    (file-writable-p . sprite-tramp-handle-file-writable-p)
+    (find-backup-file-name . tramp-handle-find-backup-file-name)
+    (insert-directory . sprite-tramp-handle-insert-directory)
+    (insert-file-contents . sprite-tramp-handle-insert-file-contents)
+    (list-system-processes . ignore)
+    (load . tramp-handle-load)
+    (lock-file . ignore)
+    (make-auto-save-file-name . tramp-handle-make-auto-save-file-name)
+    (make-directory . sprite-tramp-handle-make-directory)
+    (make-nearby-temp-file . tramp-handle-make-nearby-temp-file)
+    (make-process . ignore)
+    (make-symbolic-link . ignore)
+    (process-file . ignore)
+    (rename-file . sprite-tramp-handle-rename-file)
+    (set-file-acl . ignore)
+    (set-file-modes . sprite-tramp-handle-set-file-modes)
+    (set-file-selinux-context . ignore)
+    (set-file-times . ignore)
+    (set-visited-file-modtime . tramp-handle-set-visited-file-modtime)
+    (shell-command . ignore)
+    (start-file-process . ignore)
+    (substitute-in-file-name . tramp-handle-substitute-in-file-name)
+    (temporary-file-directory . tramp-handle-temporary-file-directory)
+    (tramp-get-home-directory . ignore)
+    (tramp-get-remote-gid . ignore)
+    (tramp-get-remote-groups . ignore)
+    (tramp-get-remote-uid . ignore)
+    (tramp-set-file-uid-gid . ignore)
+    (unhandled-file-name-directory . ignore)
+    (unlock-file . ignore)
+    (vc-registered . ignore)
+    (verify-visited-file-modtime . tramp-handle-verify-visited-file-modtime)
+    (write-region . sprite-tramp-handle-write-region))
+  "Alist of handler functions for sprite TRAMP method.")
+
+;; The main handler dispatcher for TRAMP foreign method
+(defun sprite-tramp-file-name-handler (operation &rest args)
+  "Invoke the sprite handler for OPERATION with ARGS.
+This is the TRAMP foreign file name handler for sprite: method."
+  (if-let ((fn (assoc operation sprite-tramp-file-name-handler-alist)))
+      (save-match-data (apply (cdr fn) args))
+    (tramp-run-real-handler operation args)))
+
+;; Register with TRAMP's foreign handler system
+(tramp-register-foreign-file-name-handler
+ #'sprite-tramp-file-name-p #'sprite-tramp-file-name-handler)
+
+;;; ============================================================
+;;; Sprite/Org Resolution and Token Management
+;;; ============================================================
+
+(defvar sprite-tramp--sprite-org-cache (make-hash-table :test 'equal)
+  "Cache mapping sprite names to their org.")
+
+(defvar sprite-tramp--default-org nil
+  "Default org to use for API calls.  Cached on first use.")
+
+(defun sprite-tramp--get-default-org ()
+  "Get the default org (first available org)."
+  (or sprite-tramp--default-org
+      (setq sprite-tramp--default-org (car (sprite-api-get-orgs)))))
+
+(defun sprite-tramp--get-org-for-sprite (sprite-name)
+  "Get the org that owns SPRITE-NAME.
+For now, uses the default org.  Could be extended to look up sprite ownership."
+  (or (gethash sprite-name sprite-tramp--sprite-org-cache)
+      (let ((org (sprite-tramp--get-default-org)))
+        (puthash sprite-name org sprite-tramp--sprite-org-cache)
+        org)))
+
+(defun sprite-tramp--get-token-for-sprite (sprite-name)
+  "Get API token for the org that owns SPRITE-NAME."
+  (let ((org (sprite-tramp--get-org-for-sprite sprite-name)))
+    (when org
+      (sprite-api-get-token org))))
+
+;;; ============================================================
+;;; Cache for file attributes
+;;; ============================================================
+
+(defvar sprite-tramp--attr-cache (make-hash-table :test 'equal)
+  "Cache for file attributes.  Key is (sprite . path), value is (time . attrs).")
+
+(defconst sprite-tramp--cache-ttl 5
+  "Cache TTL in seconds.")
+
+(defun sprite-tramp--cache-key (sprite path)
+  "Create cache key for SPRITE and PATH."
+  (cons sprite path))
+
+(defun sprite-tramp--cache-get (sprite path)
+  "Get cached attributes for PATH on SPRITE, or nil if expired/missing."
+  (let ((entry (gethash (sprite-tramp--cache-key sprite path) sprite-tramp--attr-cache)))
+    (when entry
+      (let ((cached-time (car entry))
+            (attrs (cdr entry)))
+        (if (< (- (float-time) cached-time) sprite-tramp--cache-ttl)
+            attrs
+          ;; Expired
+          (remhash (sprite-tramp--cache-key sprite path) sprite-tramp--attr-cache)
+          nil)))))
+
+(defun sprite-tramp--cache-put (sprite path attrs)
+  "Cache ATTRS for PATH on SPRITE."
+  (puthash (sprite-tramp--cache-key sprite path)
+           (cons (float-time) attrs)
+           sprite-tramp--attr-cache)
+  attrs)
+
+;;; ============================================================
+;;; Convert API response to Emacs file-attributes format
+;;; ============================================================
+
+(defun sprite-tramp--entry-to-attributes (entry)
+  "Convert API ENTRY to Emacs file-attributes format.
+ENTRY is an alist with keys: name, path, type, size, mode, modTime, isDir."
+  (let* ((is-dir (eq (alist-get 'isDir entry) t))
+         (size (or (alist-get 'size entry) 0))
+         (mode-str (or (alist-get 'mode entry) "644"))
+         (mode (sprite-api--parse-mode mode-str))
+         (mtime (sprite-api--parse-time (alist-get 'modTime entry))))
+    ;; file-attributes format:
+    ;; (type links uid gid atime mtime ctime size mode gid-change inode device)
+    (list (if is-dir t nil)       ; type: t=dir, nil=file, string=symlink target
+          1                        ; links
+          0                        ; uid
+          0                        ; gid
+          mtime                    ; atime (use mtime)
+          mtime                    ; mtime
+          mtime                    ; ctime (use mtime)
+          size                     ; size
+          mode                     ; mode as integer
+          nil                      ; gid-change
+          0                        ; inode
+          0)))                     ; device
+
+;;; ============================================================
+;;; Real File Operation Handlers
+;;; ============================================================
+
+(defun sprite-tramp-handle-file-attributes (filename &optional id-format)
+  "Return file attributes for FILENAME.
+ID-FORMAT specifies the format for uid/gid (ignored for now)."
+  (let* ((vec (tramp-dissect-file-name filename))
+         (sprite (tramp-file-name-host vec))
+         (localname (tramp-file-name-localname vec))
+         ;; Normalize path (remove trailing slash for files)
+         (path (if (and (> (length localname) 1)
+                        (string-suffix-p "/" localname))
+                   (substring localname 0 -1)
+                 localname)))
+    ;; Check cache first
+    (or (sprite-tramp--cache-get sprite path)
+        ;; Fetch from API
+        (let ((token (sprite-tramp--get-token-for-sprite sprite)))
+          (when token
+            (let ((response (sprite-api-fs-list sprite token path)))
+              (when response
+                (let ((entries (alist-get 'entries response)))
+                  (when (and entries (> (length entries) 0))
+                    (let ((attrs (sprite-tramp--entry-to-attributes (car entries))))
+                      (sprite-tramp--cache-put sprite path attrs)
+                      attrs))))))))))
+
+(defun sprite-tramp-handle-file-exists-p (filename)
+  "Check if FILENAME exists on the sprite."
+  (not (null (sprite-tramp-handle-file-attributes filename))))
+
+(defun sprite-tramp-handle-file-readable-p (filename)
+  "Check if FILENAME is readable on the sprite."
+  ;; If we can get attributes, assume readable
+  (sprite-tramp-handle-file-exists-p filename))
+
+(defun sprite-tramp-handle-file-writable-p (filename)
+  "Check if FILENAME is writable on the sprite.
+Returns t if the file exists and is writable, or if parent directory exists."
+  (let* ((vec (tramp-dissect-file-name filename))
+         (localname (tramp-file-name-localname vec)))
+    (if (sprite-tramp-handle-file-exists-p filename)
+        ;; File exists - check write permission
+        (let ((attrs (sprite-tramp-handle-file-attributes filename)))
+          (when attrs
+            (let ((mode (nth 8 attrs)))
+              ;; Check if any write bit is set (owner, group, or other)
+              (not (zerop (logand mode #o222))))))
+      ;; File doesn't exist - check if parent directory is writable
+      (let ((parent (file-name-directory (directory-file-name localname))))
+        (when parent
+          (sprite-tramp-handle-file-writable-p
+           (tramp-make-tramp-file-name vec parent)))))))
+
+(defun sprite-tramp-handle-file-executable-p (filename)
+  "Check if FILENAME is executable on the sprite."
+  (let ((attrs (sprite-tramp-handle-file-attributes filename)))
+    (when attrs
+      (let ((mode (nth 8 attrs)))
+        ;; Check if any execute bit is set
+        (not (zerop (logand mode #o111)))))))
+
+(defun sprite-tramp-handle-file-symlink-p (filename)
+  "Check if FILENAME is a symlink on the sprite."
+  ;; API doesn't distinguish symlinks yet
+  nil)
+
+(defun sprite-tramp-handle-file-modes (filename &optional flag)
+  "Return mode bits of FILENAME as an integer.
+FLAG is ignored for now."
+  (let ((attrs (sprite-tramp-handle-file-attributes filename)))
+    (if attrs
+        (nth 8 attrs)
+      #o644)))  ; Default if not found
+
+(defun sprite-tramp-handle-directory-files-and-attributes
+    (directory &optional full match nosort id-format count)
+  "List DIRECTORY with attributes.
+FULL, MATCH, NOSORT, ID-FORMAT, COUNT have standard meanings."
+  (let* ((vec (tramp-dissect-file-name directory))
+         (sprite (tramp-file-name-host vec))
+         (localname (tramp-file-name-localname vec))
+         (token (sprite-tramp--get-token-for-sprite sprite))
+         (result '()))
+    (when token
+      (let ((response (sprite-api-fs-list sprite token localname)))
+        (when response
+          (let ((entries (alist-get 'entries response)))
+            ;; Add . and .. entries
+            (let* ((dir-attrs (sprite-tramp-handle-file-attributes directory id-format))
+                   (parent-dir (file-name-directory (directory-file-name localname)))
+                   (parent-attrs (or (sprite-tramp-handle-file-attributes
+                                      (format "/sprite:%s:%s" sprite (or parent-dir "/"))
+                                      id-format)
+                                     dir-attrs)))
+              (push (cons (if full (concat (file-name-as-directory directory) ".") ".")
+                          dir-attrs)
+                    result)
+              (push (cons (if full (concat (file-name-as-directory directory) "..") "..")
+                          parent-attrs)
+                    result))
+            ;; Add actual entries
+            (dolist (entry entries)
+              (let* ((name (alist-get 'name entry))
+                     (fullname (if full
+                                   (concat (file-name-as-directory directory) name)
+                                 name))
+                     (attrs (sprite-tramp--entry-to-attributes entry)))
+                ;; Cache the attributes
+                (sprite-tramp--cache-put sprite (alist-get 'path entry) attrs)
+                ;; Apply match filter
+                (when (or (null match) (string-match-p match name))
+                  (push (cons fullname attrs) result))))))))
+    ;; Apply count limit
+    (when (and count (> (length result) count))
+      (setq result (seq-take result count)))
+    ;; Sort unless nosort
+    (if nosort
+        (nreverse result)
+      (sort (nreverse result) (lambda (a b) (string< (car a) (car b)))))))
+
+(defun sprite-tramp-handle-file-name-all-completions (filename directory)
+  "Return completions for FILENAME in DIRECTORY."
+  (let* ((vec (tramp-dissect-file-name directory))
+         (sprite (tramp-file-name-host vec))
+         (localname (tramp-file-name-localname vec))
+         (token (sprite-tramp--get-token-for-sprite sprite))
+         (result '()))
+    (when token
+      (let ((response (sprite-api-fs-list sprite token localname)))
+        (when response
+          (dolist (entry (alist-get 'entries response))
+            (let ((name (alist-get 'name entry))
+                  (is-dir (eq (alist-get 'isDir entry) t)))
+              (when (string-prefix-p filename name)
+                (push (if is-dir (concat name "/") name) result)))))))
+    (nreverse result)))
+
+(defun sprite-tramp-handle-file-local-copy (filename)
+  "Create a local copy of FILENAME.
+Returns the local filename."
+  (let* ((vec (tramp-dissect-file-name filename))
+         (sprite (tramp-file-name-host vec))
+         (localname (tramp-file-name-localname vec))
+         (token (sprite-tramp--get-token-for-sprite sprite))
+         (temp (make-temp-file "sprite-" nil
+                               (file-name-extension localname t))))
+    (when token
+      (let ((content (sprite-api-fs-read sprite token localname)))
+        (with-temp-file temp
+          (set-buffer-multibyte nil)
+          (insert content))))
+    temp))
+
+(defun sprite-tramp-handle-insert-file-contents
+    (filename &optional visit beg end replace)
+  "Insert contents of FILENAME into current buffer.
+VISIT, BEG, END, REPLACE have standard meanings."
+  (let* ((vec (tramp-dissect-file-name filename))
+         (sprite (tramp-file-name-host vec))
+         (localname (tramp-file-name-localname vec))
+         (token (sprite-tramp--get-token-for-sprite sprite))
+         (content nil)
+         (size 0))
+    (when token
+      ;; Try to read file, handle missing files gracefully
+      ;; We use condition-case with inhibit-quit to prevent TRAMP's signal hook
+      ;; from interfering with our error handling
+      (let ((inhibit-quit nil))
+        (condition-case err
+            (progn
+              (setq content (sprite-api-fs-read sprite token localname))
+              (setq size (length content)))
+          (file-missing
+           ;; File doesn't exist - this is OK for new file creation
+           (setq content nil size 0))
+          (file-error
+           ;; Check if it's a 404 error (file not found)
+           ;; Error format can be:
+           ;;   ("Reading file" "404" "/path")
+           ;;   ("Sprite API error" "open /path: no such file..." "/path")
+           (let* ((err-data (cdr err))
+                  (err-string (format "%S" err-data))
+                  (is-404 (string-match-p "404\\|not found\\|no such file" err-string)))
+             (if is-404
+                 ;; Treat 404 as missing file - don't re-signal
+                 (setq content nil size 0)
+               ;; Re-signal other file errors
+               (signal (car err) (cdr err))))))))
+    (when replace
+      (delete-region (point-min) (point-max)))
+    ;; Insert content if we have any
+    (when content
+      ;; Handle partial reads
+      (when (or beg end)
+        (setq content (substring content (or beg 0) end)))
+      (insert content))
+    ;; Always set buffer-file-name when visiting
+    (when visit
+      (setq buffer-file-name filename)
+      (setq buffer-read-only nil)
+      (set-visited-file-modtime)
+      (set-buffer-modified-p nil))
+    (list filename size)))
+
+(defun sprite-tramp-handle-insert-directory
+    (filename switches &optional wildcard full-directory-p)
+  "Insert directory listing for FILENAME.
+SWITCHES, WILDCARD, FULL-DIRECTORY-P have standard meanings."
+  (let* ((vec (tramp-dissect-file-name filename))
+         (sprite (tramp-file-name-host vec))
+         (localname (tramp-file-name-localname vec))
+         (token (sprite-tramp--get-token-for-sprite sprite)))
+    (when token
+      (let ((response (sprite-api-fs-list sprite token localname)))
+        (when response
+          (let ((entries (alist-get 'entries response))
+                (total-blocks 0))
+            ;; Calculate total blocks (rough estimate)
+            (dolist (entry entries)
+              (cl-incf total-blocks (/ (+ (or (alist-get 'size entry) 0) 511) 512)))
+            (insert (format "total %d\n" total-blocks))
+            ;; Add . and ..
+            (insert "drwxr-xr-x  2 root root 4096 Jan  1 00:00 .\n")
+            (insert "drwxr-xr-x  2 root root 4096 Jan  1 00:00 ..\n")
+            ;; Add entries
+            (dolist (entry entries)
+              (let* ((name (alist-get 'name entry))
+                     (is-dir (eq (alist-get 'isDir entry) t))
+                     (size (or (alist-get 'size entry) 0))
+                     (mode-str (or (alist-get 'mode entry) "644"))
+                     (mode (sprite-api--parse-mode mode-str))
+                     (mtime (sprite-api--parse-time (alist-get 'modTime entry)))
+                     (time-str (format-time-string "%b %e %H:%M" mtime)))
+                (insert (format "%s  1 root root %8d %s %s\n"
+                                (sprite-tramp--mode-to-string mode is-dir)
+                                size
+                                time-str
+                                name))))))))))
+
+(defun sprite-tramp--mode-to-string (mode is-dir)
+  "Convert MODE integer to ls-style mode string.
+IS-DIR indicates if this is a directory."
+  (let ((type (if is-dir "d" "-"))
+        (ur (if (> (logand mode #o400) 0) "r" "-"))
+        (uw (if (> (logand mode #o200) 0) "w" "-"))
+        (ux (if (> (logand mode #o100) 0) "x" "-"))
+        (gr (if (> (logand mode #o040) 0) "r" "-"))
+        (gw (if (> (logand mode #o020) 0) "w" "-"))
+        (gx (if (> (logand mode #o010) 0) "x" "-"))
+        (or (if (> (logand mode #o004) 0) "r" "-"))
+        (ow (if (> (logand mode #o002) 0) "w" "-"))
+        (ox (if (> (logand mode #o001) 0) "x" "-")))
+    (concat type ur uw ux gr gw gx or ow ox)))
+
+;;; ============================================================
+;;; Cache Invalidation
+;;; ============================================================
+
+(defun sprite-tramp--invalidate-cache (sprite path)
+  "Invalidate cache for PATH on SPRITE and its parent directory."
+  (remhash (sprite-tramp--cache-key sprite path) sprite-tramp--attr-cache)
+  ;; Also invalidate parent directory
+  (let ((parent (file-name-directory (directory-file-name path))))
+    (when parent
+      (remhash (sprite-tramp--cache-key sprite parent) sprite-tramp--attr-cache))))
+
+;;; ============================================================
+;;; Write Operations
+;;; ============================================================
+
+(defun sprite-tramp-handle-write-region
+    (start end filename &optional append visit lockname mustbenew)
+  "Write region from START to END to FILENAME.
+APPEND if non-nil means append to existing file contents.
+VISIT if non-nil means set this file as visited file.
+LOCKNAME is ignored (no locking support).
+MUSTBENEW if non-nil signals error if file already exists."
+  (let* ((vec (tramp-dissect-file-name filename))
+         (sprite (tramp-file-name-host vec))
+         (localname (tramp-file-name-localname vec))
+         (token (sprite-tramp--get-token-for-sprite sprite))
+         (coding-system-for-write 'raw-text-unix)
+         content)
+    (unless token
+      (signal 'file-error (list "Cannot get token for sprite" sprite)))
+    ;; Handle mustbenew
+    (when (and mustbenew (sprite-tramp-handle-file-exists-p filename))
+      (if (eq mustbenew 'excl)
+          (signal 'file-already-exists (list "File exists" filename))
+        (unless (yes-or-no-p (format "File %s exists; overwrite? " filename))
+          (signal 'file-already-exists (list "File exists" filename)))))
+    ;; Get content to write
+    (setq content
+          (if (and (integerp start) (integerp end))
+              (encode-coding-string
+               (buffer-substring-no-properties start end)
+               'utf-8)
+            ;; START could be a string (content to write)
+            (if (stringp start)
+                (encode-coding-string start 'utf-8)
+              (encode-coding-string
+               (buffer-substring-no-properties (point-min) (point-max))
+               'utf-8))))
+    ;; Handle append mode
+    (when append
+      (condition-case nil
+          (let ((existing (sprite-api-fs-read sprite token localname)))
+            (when existing
+              (setq content (concat existing content))))
+        (file-missing nil)))  ; File doesn't exist yet, that's OK
+    ;; Write the file, creating parent dirs if needed
+    (sprite-api-fs-write sprite token localname content nil t)
+    ;; Invalidate cache
+    (sprite-tramp--invalidate-cache sprite localname)
+    ;; Handle visit semantics
+    (when (or (eq visit t) (stringp visit))
+      (setq buffer-file-name (if (stringp visit) visit filename))
+      (set-visited-file-modtime)
+      (set-buffer-modified-p nil))
+    (when (stringp visit)
+      (message "Wrote %s" visit))
+    (when (eq visit t)
+      (message "Wrote %s" filename))
+    ;; Return nil as per Emacs convention
+    nil))
+
+(defun sprite-tramp-handle-make-directory (dir &optional parents)
+  "Create directory DIR on the sprite.
+PARENTS if non-nil means create parent directories as needed."
+  (let* ((vec (tramp-dissect-file-name dir))
+         (sprite (tramp-file-name-host vec))
+         (localname (tramp-file-name-localname vec))
+         (token (sprite-tramp--get-token-for-sprite sprite)))
+    (unless token
+      (signal 'file-error (list "Cannot get token for sprite" sprite)))
+    ;; Check if directory already exists
+    (when (sprite-tramp-handle-file-exists-p dir)
+      (signal 'file-already-exists (list "File exists" dir)))
+    ;; Use exec mkdir to create the directory
+    (let* ((mkdir-cmd (if parents
+                          (list "mkdir" "-p" localname)
+                        (list "mkdir" localname)))
+           (result (sprite-api-exec sprite token mkdir-cmd)))
+      ;; mkdir returns empty on success
+      (when (and result (string-match-p "\\S-" result))
+        ;; Non-empty output likely means error
+        (unless (string-match-p "File exists" result)
+          (signal 'file-error (list "Cannot create directory" dir result)))))
+    ;; Invalidate cache
+    (sprite-tramp--invalidate-cache sprite localname)))
+
+(defun sprite-tramp-handle-delete-file (filename &optional trash)
+  "Delete FILENAME from the sprite.
+TRASH is ignored (no trash support)."
+  (let* ((vec (tramp-dissect-file-name filename))
+         (sprite (tramp-file-name-host vec))
+         (localname (tramp-file-name-localname vec))
+         (token (sprite-tramp--get-token-for-sprite sprite)))
+    (unless token
+      (signal 'file-error (list "Cannot get token for sprite" sprite)))
+    (sprite-api-fs-delete sprite token localname nil)
+    ;; Invalidate cache
+    (sprite-tramp--invalidate-cache sprite localname)))
+
+(defun sprite-tramp-handle-delete-directory (directory &optional recursive trash)
+  "Delete DIRECTORY from the sprite.
+RECURSIVE if non-nil means delete contents recursively.
+TRASH is ignored (no trash support)."
+  (let* ((vec (tramp-dissect-file-name directory))
+         (sprite (tramp-file-name-host vec))
+         (localname (tramp-file-name-localname vec))
+         (token (sprite-tramp--get-token-for-sprite sprite)))
+    (unless token
+      (signal 'file-error (list "Cannot get token for sprite" sprite)))
+    (sprite-api-fs-delete sprite token localname recursive)
+    ;; Invalidate cache
+    (sprite-tramp--invalidate-cache sprite localname)))
+
+(defun sprite-tramp-handle-rename-file (filename newname &optional ok-if-already-exists)
+  "Rename FILENAME to NEWNAME on the sprite.
+OK-IF-ALREADY-EXISTS if nil signals error if NEWNAME exists."
+  (let* ((vec (tramp-dissect-file-name filename))
+         (sprite (tramp-file-name-host vec))
+         (localname (tramp-file-name-localname vec))
+         (newvec (tramp-dissect-file-name newname))
+         (newlocalname (tramp-file-name-localname newvec))
+         (token (sprite-tramp--get-token-for-sprite sprite)))
+    (unless token
+      (signal 'file-error (list "Cannot get token for sprite" sprite)))
+    ;; Verify both files are on same sprite
+    (unless (string= sprite (tramp-file-name-host newvec))
+      (signal 'file-error (list "Cannot rename across sprites" filename newname)))
+    ;; Check if target exists
+    (when (and (not ok-if-already-exists)
+               (sprite-tramp-handle-file-exists-p newname))
+      (signal 'file-already-exists (list "File exists" newname)))
+    ;; Perform rename
+    (sprite-api-fs-rename sprite token localname newlocalname)
+    ;; Invalidate caches for both paths
+    (sprite-tramp--invalidate-cache sprite localname)
+    (sprite-tramp--invalidate-cache sprite newlocalname)))
+
+(defun sprite-tramp-handle-copy-file
+    (filename newname &optional ok-if-already-exists keep-time
+              preserve-uid-gid preserve-extended-attributes)
+  "Copy FILENAME to NEWNAME on the sprite.
+OK-IF-ALREADY-EXISTS if nil signals error if NEWNAME exists.
+KEEP-TIME if non-nil preserves modification time.
+PRESERVE-UID-GID and PRESERVE-EXTENDED-ATTRIBUTES control attribute preservation."
+  (let* ((vec (tramp-dissect-file-name filename))
+         (sprite (tramp-file-name-host vec))
+         (localname (tramp-file-name-localname vec))
+         (token (sprite-tramp--get-token-for-sprite sprite))
+         (newvec (tramp-dissect-file-name newname))
+         (newlocalname (tramp-file-name-localname newvec)))
+    (unless token
+      (signal 'file-error (list "Cannot get token for sprite" sprite)))
+    ;; Check if copying to/from same sprite
+    (if (and (tramp-tramp-file-p newname)
+             (string= sprite (tramp-file-name-host newvec)))
+        ;; Same sprite: use API copy
+        (progn
+          (when (and (not ok-if-already-exists)
+                     (sprite-tramp-handle-file-exists-p newname))
+            (signal 'file-already-exists (list "File exists" newname)))
+          (sprite-api-fs-copy sprite token localname newlocalname
+                              nil (or keep-time preserve-uid-gid))
+          (sprite-tramp--invalidate-cache sprite newlocalname))
+      ;; Different sprite or local: read then write
+      (let ((content (sprite-api-fs-read sprite token localname)))
+        (if (tramp-tramp-file-p newname)
+            ;; Remote destination
+            (let* ((new-token (sprite-tramp--get-token-for-sprite
+                               (tramp-file-name-host newvec))))
+              (when (and (not ok-if-already-exists)
+                         (sprite-tramp-handle-file-exists-p newname))
+                (signal 'file-already-exists (list "File exists" newname)))
+              (sprite-api-fs-write (tramp-file-name-host newvec)
+                                   new-token newlocalname content nil t)
+              (sprite-tramp--invalidate-cache (tramp-file-name-host newvec) newlocalname))
+          ;; Local destination
+          (when (and (not ok-if-already-exists) (file-exists-p newname))
+            (signal 'file-already-exists (list "File exists" newname)))
+          (with-temp-file newname
+            (set-buffer-multibyte nil)
+            (insert content)))))))
+
+(defun sprite-tramp-handle-set-file-modes (filename mode &optional flag)
+  "Set file modes of FILENAME to MODE.
+FLAG is ignored."
+  (let* ((vec (tramp-dissect-file-name filename))
+         (sprite (tramp-file-name-host vec))
+         (localname (tramp-file-name-localname vec))
+         (token (sprite-tramp--get-token-for-sprite sprite))
+         (mode-str (format "%o" mode)))
+    (unless token
+      (signal 'file-error (list "Cannot get token for sprite" sprite)))
+    (sprite-api-fs-chmod sprite token localname mode-str nil)
+    ;; Invalidate cache
+    (sprite-tramp--invalidate-cache sprite localname)))
 
 (defgroup sprite-tramp nil
   "TRAMP integration for Sprites."
