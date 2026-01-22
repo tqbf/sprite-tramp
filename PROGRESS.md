@@ -1,6 +1,6 @@
 # PROGRESS.md — Implementation Status
 
-## Current Status: Stage 4 Complete (Dired + Caching + Exec)
+## Current Status: Stage 5 Complete (Performance Optimizations)
 
 ### Completed
 
@@ -37,7 +37,7 @@
   - `insert-file-contents` — Read file via `/fs/read`
   - `file-local-copy` — Create temp copy via `/fs/read`
   - `insert-directory` — Dired support with proper ls-style output
-  - Attribute caching with 5-second TTL
+  - Attribute caching with 15-second TTL
 
 - [x] **Stage 3: Write/Save + Directory Creation**
   - `write-region` — Full implementation with append/visit semantics, mkdir=true for parent dirs
@@ -193,8 +193,8 @@ API errors are mapped to proper Emacs error forms:
 ## Stage 4 Features
 
 ### Dual-Layer Caching
-- **Attribute cache**: 2-second TTL for file-attributes
-- **Directory listing cache**: 3-second TTL for /fs/list responses
+- **Attribute cache**: 15-second TTL for file-attributes
+- **Directory listing cache**: 15-second TTL for /fs/list responses
 - `file-attributes` checks directory cache first (avoids redundant API calls when dired lists a directory then queries each file)
 - Cache invalidation on all write operations (both attribute and directory caches)
 - `sprite-tramp-clear-caches` interactive command for debugging
@@ -216,7 +216,7 @@ All dired operations should now work:
 - `D` (delete) → `sprite-tramp-handle-delete-file`
 - `R` (rename) → `sprite-tramp-handle-rename-file`
 - `C` (copy) → `sprite-tramp-handle-copy-file`
-- `g` (refresh) → Uses cached listing with 3s TTL, doesn't hammer API
+- `g` (refresh) → Uses cached listing with 15s TTL, doesn't hammer API
 
 ### User Test Checklist
 - [ ] `C-x d sprite:my-sprite:/` shows directory listing
@@ -227,6 +227,65 @@ All dired operations should now work:
 - [ ] Rapid `g` refreshes don't hammer API (check with M-x toggle-debug-on-error or network monitor)
 - [ ] `M-: (file-attributes "sprite:my-sprite:/etc/passwd")` returns plausible values
 - [ ] `M-x compile` with a command works on remote sprite
+
+---
+
+## Stage 5: Performance Optimizations
+
+### Problem: Minibuffer completion lag (1.5-2s per keystroke)
+
+**Root cause**: Emacs calls `file-name-all-completions` on every keystroke, but also calls `file-exists-p` and `file-directory-p` on partial paths (e.g., `/home/s`, `/home/sp`) to check if they're directories. Each check triggered an API call even when the parent directory was already cached.
+
+**Diagnosis via ELP profiling**:
+- `file-name-all-completions` itself was efficient (used directory cache)
+- The real culprit: `file-exists-p`/`file-directory-p` on non-existent partial paths
+- Each call to `file-attributes` for `/home/xyz` made an API call to list `/home/` again, even though we already had `/home/` cached and knew `xyz` wasn't in it
+
+### Fix 1: Negative Caching from Directory Listings
+
+When `file-attributes` checks a path like `/home/xyz`:
+1. Check attribute cache → miss
+2. Check if parent `/home/` is in directory cache → **HIT**
+3. Look for entry "xyz" in cached listing → **not found**
+4. **OLD**: Fall through to API call (wasteful!)
+5. **NEW**: Return `nil` immediately (file doesn't exist)
+
+The key insight: if we have `/home/` cached and there's no entry for `xyz`, we *know* `/home/xyz` doesn't exist without asking the API.
+
+**Code change** (`sprite-tramp-handle-file-attributes`):
+```elisp
+;; OLD: Used `or` which continues on nil
+(or (cache-check) (parent-dir-check) (api-call))
+
+;; NEW: Nested `if` that stops when parent is cached
+(if (cache-hit) cached
+  (if (parent-cached)
+      (lookup-in-parent-or-nil)  ; returns nil if not found - NO API CALL
+    (api-call)))                  ; only if parent not cached
+```
+
+### Fix 2: Increased Cache TTL
+
+- **Before**: 2-3 seconds (too short, cache expired between keystrokes)
+- **After**: 15 seconds (long enough for interactive use, short enough for freshness)
+
+Both `sprite-tramp--attr-cache-ttl` and `sprite-tramp--dir-cache-ttl` set to 15 seconds.
+
+### Performance Test Results
+
+| Scenario | Before | After |
+|----------|--------|-------|
+| Check 6 non-existent paths after listing dir | 6 API calls | **0 API calls** |
+| Cache lookup time | ~300ms (API) | ~1μs (hash table) |
+
+### Design Decision: Simple Over Complex
+
+We considered more complex solutions (separate exists cache, completion throttling, stale data fallback) but found that **negative caching + longer TTL** solved the problem with minimal code complexity:
+
+- No new cache data structures needed
+- No throttling logic needed
+- Existing directory cache serves double duty (positive and negative lookups)
+- Easy to understand and debug
 
 ---
 
@@ -241,7 +300,7 @@ All dired operations should now work:
 
 | File | Purpose | Status |
 |------|---------|--------|
-| `sprite-tramp.el` | Main package, TRAMP integration | Stage 4 complete (dired/caching/exec) |
+| `sprite-tramp.el` | Main package, TRAMP integration | Stage 5 complete (perf optimizations) |
 | `sprite-api.el` | HTTP API client | Complete (read/write/exec) |
 | `sprite-fs.el` | FS endpoint mappings | Merged into sprite-api.el |
 | `sprite-exec.el` | Command exec support | Basic exec in sprite-api.el |

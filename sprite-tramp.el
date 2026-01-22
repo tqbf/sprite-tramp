@@ -252,10 +252,10 @@ For now, uses the default org.  Could be extended to look up sprite ownership."
 (defvar sprite-tramp--dir-cache (make-hash-table :test 'equal)
   "Cache for directory listings.  Key is (sprite . path), value is (time . entries).")
 
-(defconst sprite-tramp--attr-cache-ttl 2
+(defconst sprite-tramp--attr-cache-ttl 15
   "Attribute cache TTL in seconds.")
 
-(defconst sprite-tramp--dir-cache-ttl 3
+(defconst sprite-tramp--dir-cache-ttl 15
   "Directory listing cache TTL in seconds.")
 
 (defun sprite-tramp--cache-key (sprite path)
@@ -354,20 +354,23 @@ ID-FORMAT specifies the format for uid/gid (ignored for now)."
                        (file-name-directory (directory-file-name path))))
          (basename (file-name-nondirectory (directory-file-name path))))
     ;; Check attribute cache first
-    (or (sprite-tramp--cache-get sprite path)
+    (let ((cached-attrs (sprite-tramp--cache-get sprite path)))
+      (if cached-attrs
+          cached-attrs
         ;; Check if parent directory listing is cached
-        (when parent-dir
-          (let ((cached-dir (sprite-tramp--dir-cache-get sprite parent-dir)))
-            (when cached-dir
+        (let ((cached-dir (and parent-dir
+                               (sprite-tramp--dir-cache-get sprite parent-dir))))
+          (if cached-dir
+              ;; Parent is cached - look up entry or return nil (negative cache)
               (let* ((entries (alist-get 'entries cached-dir))
                      (entry (seq-find (lambda (e) (string= (alist-get 'name e) basename))
                                       entries)))
                 (when entry
                   (let ((attrs (sprite-tramp--entry-to-attributes entry)))
                     (sprite-tramp--cache-put sprite path attrs)
-                    attrs))))))
-        ;; Fetch from API
-        (let ((token (sprite-tramp--get-token-for-sprite sprite)))
+                    attrs)))
+            ;; Parent not cached - fetch from API
+            (let ((token (sprite-tramp--get-token-for-sprite sprite)))
           (when token
             (if (string= path "/")
                 ;; Special case for root: synthesize attributes
@@ -384,7 +387,7 @@ ID-FORMAT specifies the format for uid/gid (ignored for now)."
                     (when entry
                       (let ((attrs (sprite-tramp--entry-to-attributes entry)))
                         (sprite-tramp--cache-put sprite path attrs)
-                        attrs)))))))))))
+                        attrs))))))))))))))
 
 (defun sprite-tramp-handle-file-exists-p (filename)
   "Check if FILENAME exists on the sprite."

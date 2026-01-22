@@ -36,7 +36,6 @@ Returns a list of org name strings.  Cached after first call."
                 (if (zerop exit-code)
                     (let ((output (buffer-string))
                           (orgs '()))
-                      ;; Parse lines like "  1. thomas-ptacek (via fly.io login: ...)"
                       (dolist (line (split-string output "\n"))
                         (when (string-match "^[[:space:]]*[0-9]+\\.[[:space:]]+\\([^[:space:]]+\\)" line)
                           (push (match-string 1 line) orgs)))
@@ -91,9 +90,9 @@ Returns parsed JSON response or nil on error."
            (message "JSON parse error: %s" err)
            nil))))))
 
-(defun sprite-api-list-sprites (org token)
-  "List all sprites for ORG using TOKEN.
-Returns a list of sprite alists."
+(defun sprite-api-list-sprites (_org token)
+  "List all sprites for org using TOKEN.
+Returns a list of sprite alists.  ORG argument reserved for future use."
   (let* ((url (concat sprite-api-base-url "/sprites"))
          (response (sprite-api--request "GET" url token)))
     (when response

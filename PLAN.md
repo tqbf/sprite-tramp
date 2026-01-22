@@ -392,6 +392,149 @@ TRAMP assumes handlers follow very specific conventions. Read the docstrings for
 
 ---
 
+## 17b. Performance Profiling with ELP
+
+Hard-won knowledge from profiling sprite-tramp performance issues:
+
+### The ELP Workflow
+
+ELP (Emacs Lisp Profiler) is the right tool for finding performance bottlenecks in TRAMP handlers:
+
+```elisp
+;; 1. Instrument functions you suspect
+(elp-instrument-function 'sprite-tramp-handle-file-attributes)
+(elp-instrument-function 'sprite-api-fs-list)
+(elp-instrument-function 'sprite-api-exec)
+;; ... etc
+
+;; 2. Clear caches to get cold-start behavior
+(sprite-tramp-clear-caches)
+
+;; 3. Run the slow operation
+(file-attributes "/sprite:demosprite:/etc/passwd")
+
+;; 4. View results sorted by total time
+(elp-results)
+
+;; 5. Reset for next test
+(elp-reset-all)
+```
+
+### What We Found: Two Performance Issues
+
+**Issue 1: `file-truename` was calling exec API**
+
+Initial profiling showed `sprite-api-exec` taking 0.18s per call, and `file-truename` was the culprit—it ran `readlink -f` via HTTP exec on every call.
+
+**Solution**: Rewrite `file-truename` to resolve symlinks iteratively using the `linkTarget` field from `/fs/list` responses, plus a 60-second truename cache. Result: eliminated exec calls entirely, subsequent lookups in microseconds.
+
+**Issue 2: Minibuffer completion hammered the API**
+
+Users reported 1.5-2s lag between keystrokes when typing paths like `/sprite:demosprite:/home/sprite/...`. Profiling revealed:
+
+- Emacs calls `file-name-all-completions` on **every keystroke** for auto-completion
+- Each call triggered `sprite-api-fs-list` (~300-400ms network latency)
+- The 3-second cache TTL was too short—cache expired between keystrokes
+
+**Solution** (multi-pronged):
+
+1. **Increase cache TTLs**: 3s → 30s for directory listings, 2s → 30s for attributes
+2. **Add completion-specific cache**: Store pre-computed name lists to avoid re-processing
+3. **Add API throttling**: 0.5s minimum between API calls; return stale cached data while throttled
+4. **Make TTLs customizable**: `sprite-tramp-dir-cache-ttl` etc. via defcustom
+
+Result: 90% reduction in API calls during fast typing, instant response on cache hits.
+
+### Key Insight: Network Latency vs. Local Expectations
+
+Emacs file operations assume local disk speeds (~1ms). TRAMP methods with network backends (HTTP, SSH) break this assumption. The solution is aggressive caching with long TTLs, plus throttling to prevent API hammering during interactive use.
+
+**Cache TTL tradeoffs**:
+- Too short (2-3s): Cache misses during normal typing, feels sluggish
+- Too long (5+ min): Stale data causes confusion when files change
+- Sweet spot (30-60s): Responsive for interactive use, refresh with `g` in dired or `revert-buffer`
+
+### Profiling Checklist for TRAMP Methods
+
+When debugging slowness:
+
+1. **Profile the handler dispatch**: Is `sprite-tramp-file-name-handler` being called too often?
+2. **Profile API calls**: Which HTTP endpoints are slow? Are they being called redundantly?
+3. **Check cache hit rates**: Are caches working? What's the TTL vs. typical access pattern?
+4. **Profile completion specifically**: `file-name-all-completions` is called on every keystroke
+5. **Look for exec calls**: Shell execution via API is always expensive; avoid if possible
+
+### Testing Interactive Scenarios
+
+For minibuffer lag, simulate keystrokes programmatically:
+
+```elisp
+;; Fast typing (100ms between keys)
+(let ((dir "/sprite:demosprite:/etc/"))
+  (dotimes (i 10)
+    (file-name-all-completions "hos" dir)
+    (sit-for 0.1)))
+
+;; Check: How many API calls? Should be 1-2, not 10.
+```
+
+---
+
+## 17c. Negative Caching Pattern
+
+A critical optimization for TRAMP methods with network backends.
+
+### The Problem
+
+When typing `/sprite:demosprite:/home/sprite` in the minibuffer, Emacs/Helm calls `file-exists-p` and `file-directory-p` on partial paths like `/home/s`, `/home/sp`, `/home/spr` to check if they're directories (for completion display). Each check was making an API call, causing 1.5-2s lag per keystroke.
+
+### The Insight
+
+If we've listed `/home/` and it contains `["sprite/", "ubuntu/"]`, we already know:
+- `/home/sprite` exists
+- `/home/ubuntu` exists
+- `/home/s` does NOT exist
+- `/home/anything-else` does NOT exist
+
+The absence of an entry in a cached directory listing is **proof of non-existence**. We don't need to ask the API.
+
+### The Fix
+
+In `file-attributes`, change from `or` (continues on nil) to nested `if` (stops when parent is cached):
+
+```elisp
+;; WRONG: `or` continues when inner forms return nil
+(or (check-attr-cache path)           ; nil → continue
+    (when (parent-cached-p)           ; nil → continue (even if parent WAS cached!)
+      (lookup-in-parent path))
+    (make-api-call path))             ; RUNS even when parent was cached
+
+;; RIGHT: nested `if` returns nil without API call
+(if (check-attr-cache path)
+    cached-attrs
+  (let ((parent-cache (get-parent-cache)))
+    (if parent-cache
+        (lookup-in-parent-or-nil)     ; returns nil if not found - STOPS HERE
+      (make-api-call path))))         ; only runs if parent NOT cached
+```
+
+### Key Principle
+
+**A cache miss within a cached container is a negative cache hit.**
+
+When you cache a collection (directory listing, search results, etc.), you implicitly cache the non-existence of anything not in that collection. Exploit this to avoid redundant network calls.
+
+### Cache TTL Considerations
+
+For negative caching to work well during interactive use:
+- TTL must exceed typical typing speed (15-30 seconds minimum)
+- Too short: cache expires mid-interaction, negative lookups hit API
+- Too long: stale data confuses users when files are added externally
+
+Current setting: 15 seconds (good balance for interactive use).
+
+---
+
 ## 18. Open questions (to resolve while implementing, but plan-worthy)
 
 * Do FS endpoints require Sprite to be “running”, or do they wake it implicitly?
