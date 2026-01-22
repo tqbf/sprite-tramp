@@ -51,13 +51,25 @@
 
 ;; Register the sprite method with TRAMP.
 ;; We don't set login-program or remote-shell because we handle everything
-;; via HTTP API, not SSH.
+;; via HTTP API, not SSH.  We deliberately omit tramp-remote-shell to avoid
+;; TRAMP treating this as an SSH-like method.
+;; We include %h in login-args to satisfy TRAMP's hostname validation check.
 (add-to-list 'tramp-methods
              `(,sprite-tramp-method
                (tramp-login-program nil)
-               (tramp-login-args nil)
-               (tramp-remote-shell "/bin/sh")
-               (tramp-remote-shell-args ("-c"))))
+               (tramp-login-args (("%h")))))
+
+;; Advise tramp-sh-file-name-handler-p to return nil for sprite method.
+;; This prevents TRAMP from treating sprite as an SSH-like method that
+;; requires multi-hop hostname validation.
+(defun sprite-tramp--not-sh-handler-p (orig-fun vec)
+  "Advice for `tramp-sh-file-name-handler-p' to exclude sprite method.
+ORIG-FUN is the original function, VEC is the TRAMP file name vector."
+  (and (not (string= (tramp-file-name-method vec) sprite-tramp-method))
+       (funcall orig-fun vec)))
+
+(with-eval-after-load 'tramp-sh
+  (advice-add 'tramp-sh-file-name-handler-p :around #'sprite-tramp--not-sh-handler-p))
 
 ;;; ============================================================
 ;;; Filename Handler (sprite:<name>:/path → /sprite:<name>:/path)
@@ -209,9 +221,39 @@ This is the TRAMP foreign file name handler for sprite: method."
       (save-match-data (apply (cdr fn) args))
     (tramp-run-real-handler operation args)))
 
-;; Register with TRAMP's foreign handler system
+;; Register with TRAMP's foreign handler system.
+;; Must be done before the sh handler fallback is registered.
 (tramp-register-foreign-file-name-handler
  #'sprite-tramp-file-name-p #'sprite-tramp-file-name-handler)
+
+;;; ============================================================
+;;; TRAMP Hostname Completion (required for completion to work)
+;;; ============================================================
+
+(defun sprite-tramp--parse-sprite-names ()
+  "Return a list of sprite names for TRAMP completion.
+Returns list of (nil SPRITE-NAME) pairs as TRAMP expects."
+  (let ((result nil))
+    (dolist (org (ignore-errors (sprite-api-get-orgs)))
+      (let ((token (ignore-errors (sprite-api-get-token org))))
+        (when token
+          (dolist (sprite (ignore-errors (sprite-api-list-sprites org token)))
+            (let ((name (alist-get 'name sprite)))
+              (when name
+                (push (list nil name) result)))))))
+    result))
+
+;; Register completion function for sprite method
+;; This tells TRAMP what hostnames are valid for sprite: method
+(tramp-set-completion-function
+ sprite-tramp-method
+ '((sprite-tramp--parse-sprite-names "")))
+
+;; Ensure our foreign handler is found before the sh fallback.
+;; Re-register after tramp-sh loads to ensure we're before the identity fallback.
+(with-eval-after-load 'tramp-sh
+  (tramp-register-foreign-file-name-handler
+   #'sprite-tramp-file-name-p #'sprite-tramp-file-name-handler))
 
 ;;; ============================================================
 ;;; Sprite/Org Resolution and Token Management
