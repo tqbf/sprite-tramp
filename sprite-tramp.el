@@ -130,17 +130,23 @@ This must be called before TRAMP's handler to intercept sprite: prefixes."
 ;;; ============================================================
 
 ;; Predicate: check if this is a sprite method file
-(defsubst sprite-tramp-file-name-p (vec-or-filename)
+(defun sprite-tramp-file-name-p (vec-or-filename)
   "Check if VEC-OR-FILENAME is for the sprite method."
-  (when-let* ((vec (tramp-ensure-dissected-file-name vec-or-filename)))
-    (string= (tramp-file-name-method vec) sprite-tramp-method)))
+  (ignore-errors
+    (let* ((vec (cond
+                 ((tramp-file-name-p vec-or-filename) vec-or-filename)
+                 ((stringp vec-or-filename)
+                  (tramp-dissect-file-name vec-or-filename))
+                 (t nil))))
+      (and vec
+           (string= (tramp-file-name-method vec) sprite-tramp-method)))))
 
 ;; Handler alist: maps file operations to our handlers
 ;; We use tramp-handle-* for things TRAMP can do generically,
 ;; and sprite-tramp-handle-* for sprite-specific operations
 (defconst sprite-tramp-file-name-handler-alist
-  '((access-file . tramp-handle-access-file)
-    (add-name-to-file . tramp-handle-add-name-to-file)
+  '((access-file . sprite-tramp-handle-access-file)
+    (add-name-to-file . ignore)
     (copy-directory . tramp-handle-copy-directory)
     (copy-file . sprite-tramp-handle-copy-file)
     (delete-directory . sprite-tramp-handle-delete-directory)
@@ -149,9 +155,9 @@ This must be called before TRAMP's handler to intercept sprite: prefixes."
     (directory-files . sprite-tramp-handle-directory-files)
     (directory-files-and-attributes . sprite-tramp-handle-directory-files-and-attributes)
     (dired-compress-file . ignore)
-    (dired-uncache . tramp-handle-dired-uncache)
-    (expand-file-name . tramp-handle-expand-file-name)
-    (file-accessible-directory-p . tramp-handle-file-accessible-directory-p)
+    (dired-uncache . sprite-tramp-handle-dired-uncache)
+    (expand-file-name . sprite-tramp-handle-expand-file-name)
+    (file-accessible-directory-p . sprite-tramp-handle-file-accessible-directory-p)
     (file-acl . ignore)
     (file-attributes . sprite-tramp-handle-file-attributes)
     (file-directory-p . sprite-tramp-handle-file-directory-p)
@@ -168,7 +174,7 @@ This must be called before TRAMP's handler to intercept sprite: prefixes."
     (file-name-completion . tramp-handle-file-name-completion)
     (file-name-directory . tramp-handle-file-name-directory)
     (file-name-nondirectory . tramp-handle-file-name-nondirectory)
-    (file-newer-than-file-p . tramp-handle-file-newer-than-file-p)
+    (file-newer-than-file-p . sprite-tramp-handle-file-newer-than-file-p)
     (file-notify-add-watch . ignore)
     (file-notify-rm-watch . ignore)
     (file-notify-valid-p . ignore)
@@ -181,7 +187,7 @@ This must be called before TRAMP's handler to intercept sprite: prefixes."
     (file-system-info . ignore)
     (file-truename . sprite-tramp-handle-file-truename)
     (file-writable-p . sprite-tramp-handle-file-writable-p)
-    (find-backup-file-name . tramp-handle-find-backup-file-name)
+    (find-backup-file-name . sprite-tramp-handle-find-backup-file-name)
     (insert-directory . sprite-tramp-handle-insert-directory)
     (insert-file-contents . sprite-tramp-handle-insert-file-contents)
     (list-system-processes . ignore)
@@ -198,7 +204,7 @@ This must be called before TRAMP's handler to intercept sprite: prefixes."
     (set-file-modes . sprite-tramp-handle-set-file-modes)
     (set-file-selinux-context . ignore)
     (set-file-times . ignore)
-    (set-visited-file-modtime . tramp-handle-set-visited-file-modtime)
+    (set-visited-file-modtime . sprite-tramp-handle-set-visited-file-modtime)
     (shell-command . ignore)
     (start-file-process . ignore)
     (substitute-in-file-name . tramp-handle-substitute-in-file-name)
@@ -211,9 +217,14 @@ This must be called before TRAMP's handler to intercept sprite: prefixes."
     (unhandled-file-name-directory . ignore)
     (unlock-file . ignore)
     (vc-registered . ignore)
-    (verify-visited-file-modtime . tramp-handle-verify-visited-file-modtime)
+    (verify-visited-file-modtime . sprite-tramp-handle-verify-visited-file-modtime)
     (write-region . sprite-tramp-handle-write-region))
   "Alist of handler functions for sprite TRAMP method.")
+
+;; Recursion guard to prevent infinite loops in file operations
+(defvar sprite-tramp--in-operation nil
+  "Non-nil when we're inside a sprite-tramp operation.
+Used to prevent infinite recursion from re-entrant calls.")
 
 ;; The main handler dispatcher for TRAMP foreign method
 (defun sprite-tramp-file-name-handler (operation &rest args)
@@ -222,6 +233,18 @@ This is the TRAMP foreign file name handler for sprite: method."
   (if-let ((fn (assoc operation sprite-tramp-file-name-handler-alist)))
       (save-match-data (apply (cdr fn) args))
     (tramp-run-real-handler operation args)))
+
+;; Prevent project-try-vc from running on sprite files to avoid recursion
+(defun sprite-tramp--project-try-sprite (dir)
+  "Return a minimal project for DIR if it's a sprite path.
+This prevents project-try-vc from running and causing recursion."
+  (when (and (stringp dir) (string-prefix-p "/sprite:" dir))
+    ;; Return a transient project so project.el stops looking
+    (cons 'transient dir)))
+
+;; Add our project function with high priority to intercept before vc
+(with-eval-after-load 'project
+  (add-hook 'project-find-functions #'sprite-tramp--project-try-sprite -90))
 
 ;; Register with TRAMP's foreign handler system.
 ;; Must be done before the sh handler fallback is registered.
@@ -439,6 +462,45 @@ ID-FORMAT specifies the format for uid/gid (ignored for now)."
   "Check if FILENAME exists on the sprite."
   (not (null (sprite-tramp-handle-file-attributes filename))))
 
+(defun sprite-tramp-handle-access-file (filename string)
+  "Check if FILENAME is accessible, signaling an error if not.
+STRING is used in the error message."
+  (unless (sprite-tramp-handle-file-exists-p filename)
+    (signal 'file-missing (list string "No such file or directory" filename))))
+
+(defun sprite-tramp-handle-file-accessible-directory-p (filename)
+  "Check if FILENAME is an accessible directory."
+  (and (sprite-tramp-handle-file-exists-p filename)
+       (sprite-tramp-handle-file-directory-p filename)))
+
+(defun sprite-tramp-handle-dired-uncache (dir)
+  "Remove DIR from the sprite cache."
+  (let* ((vec (tramp-dissect-file-name dir))
+         (sprite (tramp-file-name-host vec))
+         (localname (tramp-file-name-localname vec)))
+    (sprite-tramp--invalidate-cache sprite localname)))
+
+(defun sprite-tramp-handle-expand-file-name (name &optional dir)
+  "Expand NAME relative to DIR for sprite files."
+  ;; Use tramp-run-real-handler to avoid infinite recursion
+  (let ((dir (or dir default-directory)))
+    (cond
+     ;; Handle ~ expansion - just use local home for now
+     ((string-prefix-p "~" name)
+      (tramp-run-real-handler 'expand-file-name (list name)))
+     ;; Absolute sprite path - already expanded
+     ((string-match "\\`/sprite:" name)
+      name)
+     ;; Relative path with sprite dir - combine them
+     ((and (stringp dir) (string-match "\\`/sprite:\\([^:]+\\):\\(.*\\)" dir))
+      (let ((sprite (match-string 1 dir))
+            (base (match-string 2 dir)))
+        (format "/sprite:%s:%s"
+                sprite
+                (expand-file-name name base))))
+     ;; Fall back to real handler
+     (t (tramp-run-real-handler 'expand-file-name (list name dir))))))
+
 (defun sprite-tramp-handle-file-directory-p (filename)
   "Check if FILENAME is a directory on the sprite."
   (let ((attrs (sprite-tramp-handle-file-attributes filename)))
@@ -536,18 +598,15 @@ FULL, MATCH, NOSORT, ID-FORMAT, COUNT have standard meanings."
                             fresh))))
         (when response
           (let ((entries (alist-get 'entries response)))
-            ;; Add . and .. entries
-            (let* ((dir-attrs (sprite-tramp-handle-file-attributes directory id-format))
-                   (parent-dir (file-name-directory (directory-file-name localname)))
-                   (parent-attrs (or (sprite-tramp-handle-file-attributes
-                                      (format "/sprite:%s:%s" sprite (or parent-dir "/"))
-                                      id-format)
-                                     dir-attrs)))
+            ;; Add . and .. entries with synthesized directory attributes
+            ;; We synthesize these to avoid recursion when project-try-vc walks up trees
+            (let ((synth-dir-attrs (list t 1 0 0 (current-time) (current-time) (current-time)
+                                         4096 #o755 nil 0 0)))
               (push (cons (if full (concat (file-name-as-directory directory) ".") ".")
-                          dir-attrs)
+                          synth-dir-attrs)
                     result)
               (push (cons (if full (concat (file-name-as-directory directory) "..") "..")
-                          parent-attrs)
+                          synth-dir-attrs)
                     result))
             ;; Add actual entries
             (dolist (entry entries)
@@ -604,6 +663,57 @@ Uses local temp directory to avoid prompts."
              (base (file-name-nondirectory localname))
              (auto-save-name (format "#%s-%s#" base (substring hash 0 8))))
         (expand-file-name auto-save-name temporary-file-directory)))))
+
+(defun sprite-tramp-handle-find-backup-file-name (filename)
+  "Find backup file name for FILENAME.
+Uses local temp directory to store backups."
+  (let* ((vec (tramp-dissect-file-name filename))
+         (sprite (tramp-file-name-host vec))
+         (localname (tramp-file-name-localname vec))
+         (hash (md5 (format "%s:%s" sprite localname)))
+         (base (file-name-nondirectory localname))
+         (backup-name (format "%s~%s~" base (substring hash 0 8))))
+    (list (expand-file-name backup-name temporary-file-directory))))
+
+(defun sprite-tramp-handle-file-newer-than-file-p (file1 file2)
+  "Return t if FILE1 is newer than FILE2.
+If either file doesn't exist, return nil.
+Handles mixed local/remote file comparisons."
+  (let* ((attrs1 (if (tramp-tramp-file-p file1)
+                     (sprite-tramp-handle-file-attributes file1)
+                   (file-attributes file1)))
+         (attrs2 (if (tramp-tramp-file-p file2)
+                     (sprite-tramp-handle-file-attributes file2)
+                   (file-attributes file2)))
+         (time1 (and attrs1 (nth 5 attrs1)))
+         (time2 (and attrs2 (nth 5 attrs2))))
+    (and time1 time2 (time-less-p time2 time1))))
+
+(defun sprite-tramp-handle-set-visited-file-modtime (&optional time-list)
+  "Set visited file modtime.
+TIME-LIST is the modification time to set, or nil to use file's mtime."
+  (unless (buffer-file-name)
+    (error "No visited file"))
+  (unless time-list
+    (let ((attrs (sprite-tramp-handle-file-attributes (buffer-file-name))))
+      (setq time-list (and attrs (nth 5 attrs)))))
+  (when time-list
+    (set-visited-file-modtime time-list)))
+
+(defun sprite-tramp-handle-verify-visited-file-modtime (&optional buf)
+  "Check if BUF's visited file has been modified on disk.
+Returns t if the file hasn't changed, nil if it has."
+  (with-current-buffer (or buf (current-buffer))
+    (let* ((filename (buffer-file-name))
+           (attrs (and filename (sprite-tramp-handle-file-attributes filename)))
+           (mtime (and attrs (nth 5 attrs)))
+           (visited-mtime (visited-file-modtime)))
+      (or (not filename)
+          (not attrs)
+          (not mtime)
+          (equal mtime visited-mtime)
+          ;; Within 1 second is close enough
+          (< (abs (float-time (time-subtract mtime visited-mtime))) 1)))))
 
 (defun sprite-tramp-handle-file-local-copy (filename)
   "Create a local copy of FILENAME.

@@ -149,14 +149,23 @@ Signals `file-missing' if file does not exist."
   (string-to-number mode-string 8))
 
 (defun sprite-api--parse-time (iso-time)
-  "Convert ISO-TIME string to Emacs time value."
-  (if (and iso-time (not (string-empty-p iso-time)))
-      (condition-case nil
-          (encode-time (parse-time-string
-                        (replace-regexp-in-string "T" " "
-                          (replace-regexp-in-string "Z" " +0000" iso-time))))
-        (error (current-time)))
-    (current-time)))
+  "Convert ISO-TIME string to Emacs time value.
+Handles formats like:
+  - 2026-01-21T00:14:25Z (ISO 8601)
+  - 2026-01-21 00:14:25.61640854 +0000 (Go time format)"
+  (condition-case nil
+      (if (and iso-time (stringp iso-time) (not (string-empty-p iso-time)))
+          (let* (;; Remove nanoseconds (.123456789) if present
+                 (cleaned (replace-regexp-in-string "\\.[0-9]+" "" iso-time))
+                 ;; Normalize T separator to space
+                 (cleaned (replace-regexp-in-string "T" " " cleaned))
+                 ;; Normalize Z to +0000
+                 (cleaned (replace-regexp-in-string "Z\\'" " +0000" cleaned))
+                 ;; Parse using date-to-time which is more robust
+                 (parsed (date-to-time cleaned)))
+            (or parsed (current-time)))
+        (current-time))
+    (error (current-time))))
 
 ;;; ============================================================
 ;;; Error Handling
