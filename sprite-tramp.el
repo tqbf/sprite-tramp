@@ -65,7 +65,9 @@
 (defun sprite-tramp--not-sh-handler-p (orig-fun vec)
   "Advice for `tramp-sh-file-name-handler-p' to exclude sprite method.
 ORIG-FUN is the original function, VEC is the TRAMP file name vector."
-  (and (not (string= (tramp-file-name-method vec) sprite-tramp-method))
+  (and vec
+       (ignore-errors (tramp-file-name-method vec))
+       (not (string= (tramp-file-name-method vec) sprite-tramp-method))
        (funcall orig-fun vec)))
 
 (with-eval-after-load 'tramp-sh
@@ -230,18 +232,20 @@ This is the TRAMP foreign file name handler for sprite: method."
 ;;; TRAMP Hostname Completion (required for completion to work)
 ;;; ============================================================
 
-(defun sprite-tramp--parse-sprite-names ()
+(defun sprite-tramp--parse-sprite-names (&optional _ignored)
   "Return a list of sprite names for TRAMP completion.
-Returns list of (nil SPRITE-NAME) pairs as TRAMP expects."
-  (let ((result nil))
-    (dolist (org (ignore-errors (sprite-api-get-orgs)))
-      (let ((token (ignore-errors (sprite-api-get-token org))))
-        (when token
-          (dolist (sprite (ignore-errors (sprite-api-list-sprites org token)))
-            (let ((name (alist-get 'name sprite)))
-              (when name
-                (push (list nil name) result)))))))
-    result))
+Returns list of (nil SPRITE-NAME) pairs as TRAMP expects.
+_IGNORED is the argument passed by TRAMP (unused)."
+  (ignore-errors
+    (let ((result nil))
+      (dolist (org (ignore-errors (sprite-api-get-orgs)))
+        (let ((token (ignore-errors (sprite-api-get-token org))))
+          (when token
+            (dolist (sprite (ignore-errors (sprite-api-list-sprites org token)))
+              (let ((name (alist-get 'name sprite)))
+                (when name
+                  (push (list nil name) result)))))))
+      result)))
 
 ;; Register completion function for sprite method
 ;; This tells TRAMP what hostnames are valid for sprite: method
